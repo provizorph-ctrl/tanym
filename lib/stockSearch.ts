@@ -3,9 +3,10 @@ import type { SearchItemSummary, StockSeriesEntry } from './db';
 
 export const SEARCH_PAGE_SIZE = 8;
 export const DEFAULT_DIGEST_DAYS = 90;
-const MAX_LIST_NAME_LEN = 80;
+const DEFAULT_LIST_NAME_LEN = 80;
+const MIN_LIST_NAME_LEN = 12;
 const MAX_CARD_SERIES = 25;
-const MAX_TELEGRAM_MESSAGE_LEN = 4000;
+const MAX_TELEGRAM_MESSAGE_LEN = 4096;
 const CLARIFY_QUERY_THRESHOLD = 30;
 
 /**
@@ -24,6 +25,16 @@ const SERIES_DATE_SEGMENT_REGEX = /^(?:\d{2}\.\d{2}\.\d{2,4}|\d{4}-\d{2}-\d{2})$
  * Регулярное выражение для распознавания числового сегмента цены без копеек.
  */
 const SERIES_INT_PRICE_REGEX = /^(?:ц\.?\s*)?\d[\d\s\u00A0\u202F]*$/iu;
+
+/**
+ * Экранирует спецсимволы HTML для безопасной отправки сообщений с parse_mode: 'HTML' в Telegram.
+ */
+export function escapeTelegramHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
 
 /**
  * Нормализует поисковый запрос: нижний регистр, «ё» -> «е»,
@@ -49,14 +60,18 @@ export function truncateLabel(value: string, maxLen: number): string {
 }
 
 /**
- * Форматирует числовой остаток без лишних конечных нулей.
+ * Форматирует числовой остаток с пробелом в качестве разделителя тысяч (например, «19 450»)
+ * и без лишних нулей после запятой.
  */
 export function formatQuantity(qty: number): string {
   if (!Number.isFinite(qty)) {
     return '0';
   }
   const rounded = Math.round(qty * 1_000_000) / 1_000_000;
-  return String(rounded);
+  const normalized = Object.is(rounded, -0) ? 0 : rounded;
+  const [intPart, fracPart] = String(normalized).split('.');
+  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  return fracPart ? `${formattedInt},${fracPart}` : formattedInt;
 }
 
 /**
@@ -161,7 +176,8 @@ export function formatSeriesDisplay(
     }
   }
 
-  const fallbackWithoutPrice = partsWithoutPrice.join(', ') || withoutDecimalPrice || cleaned;
+  const fallbackWithoutPrice =
+    partsWithoutPrice.join(', ') || withoutDecimalPrice || cleaned;
 
   // Убираем сегменты с датами (дата срока годности выводится отдельной строкой)
   const nonDateParts = partsWithoutPrice.filter(
@@ -195,31 +211,39 @@ export function formatSeriesDisplay(
 }
 
 /**
- * Возвращает значок срока годности (❌ / ⚠️ / пусто) по дате и порогу digest_days.
+ * Формирует статус срока годности (единый формат для списка результатов и карточки):
+ * - просрочен: «❌ просрочен ДД.ММ.ГГГГ»
+ * - истекает в пределах digest_days: «⚠️ истекает ДД.ММ.ГГГГ (через N дн.)»
+ * - запас срока достаточный: «✅ годен до ДД.ММ.ГГГГ»
+ * - дата отсутствует: «срок не указан»
  */
-function getExpiryBadge(
+export function formatExpiryStatus(
   expiryDate: string | null,
   todayAlmatyIso: string,
   digestDays: number,
-): { icon: string; daysLeft: number | null } {
+): string {
   if (!expiryDate) {
-    return { icon: '', daysLeft: null };
+    return 'срок не указан';
   }
   const daysLeft = daysUntilExpiry(expiryDate, todayAlmatyIso);
+  const ruDate = formatExpiryRu(expiryDate);
   if (daysLeft < 0) {
-    return { icon: '❌', daysLeft };
+    return `❌ просрочен ${ruDate}`;
   }
   if (daysLeft <= digestDays) {
-    return { icon: '⚠️', daysLeft };
+    return `⚠️ истекает ${ruDate} (через ${daysLeft} дн.)`;
   }
-  return { icon: '', daysLeft };
+  return `✅ годен до ${ruDate}`;
 }
 
 /**
- * Формирует нумерованный список результатов поиска и компактную инлайн-клавиатуру:
- * - текст сообщения: заголовок + до 8 нумерованных строк вида «1. Название — 670 шт. · ⚠️ до 28.02.2027»
+ * Формирует HTML-текст списка результатов поиска и компактную инлайн-клавиатуру:
+ * - для каждой позиции 2 строки:
+ *   «N. Название (до 80 символов)[ (код …NNNN)]»
+ *   «   📦 <b>1 234 шт.</b> · статус срока»
  * - первый ряд кнопок: компактные номера «1» … «8»
  * - второй ряд кнопок (при totalPages > 1): «⬅️ Назад» / «Стр. X/Y» / «Вперёд ➡️»
+ * - автоматически укорачивает названия (и при необходимости запрос), чтобы сообщение не превышало 4096 символов.
  */
 export function formatSearchResultsView(params: {
   query: string;
@@ -239,41 +263,16 @@ export function formatSearchResultsView(params: {
   const isFuzzy =
     params.isFuzzy ?? params.items.some((item) => Boolean(item.is_fuzzy));
 
-  const lines: string[] = [];
-
-  if (isFuzzy) {
-    lines.push('Точных совпадений нет. Возможно, вы искали:');
-  } else {
-    lines.push(`Найдено ${params.totalCount} по запросу «${params.query}»`);
+  // Считаем повторы названий на текущей странице, чтобы при совпадении добавить (код …NNNN)
+  const nameCounts = new Map<string, number>();
+  for (const item of params.items) {
+    const key = item.nomenclature.replace(/\s+/g, ' ').trim().toLowerCase();
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
   }
-
-  if (params.totalCount > CLARIFY_QUERY_THRESHOLD) {
-    lines.push('Уточните запрос.');
-  }
-
-  lines.push('');
 
   const keyboard = new InlineKeyboard();
-
   params.items.forEach((item, index) => {
-    const number = index + 1;
-    const shortName = truncateLabel(item.nomenclature, MAX_LIST_NAME_LEN);
-    const qtyStr = formatQuantity(item.total_quantity);
-
-    let line = `${number}. ${shortName} — ${qtyStr} шт.`;
-    if (item.nearest_expiry) {
-      const { icon } = getExpiryBadge(
-        item.nearest_expiry,
-        todayAlmaty,
-        digestDays,
-      );
-      const ruDate = formatExpiryRu(item.nearest_expiry);
-      const prefix = icon ? `${icon} ` : '';
-      line += ` · ${prefix}до ${ruDate}`;
-    }
-    lines.push(line);
-
-    keyboard.text(String(number), `i:${item.item_key}`);
+    keyboard.text(String(index + 1), `i:${item.item_key}`);
   });
 
   if (totalPages > 1) {
@@ -287,7 +286,77 @@ export function formatSearchResultsView(params: {
     }
   }
 
-  return { text: lines.join('\n'), replyMarkup: keyboard };
+  const renderMessage = (nameMaxLen: number, queryMaxLen: number): string => {
+    const lines: string[] = [];
+
+    if (isFuzzy) {
+      lines.push('Точных совпадений нет. Возможно, вы искали:');
+    } else {
+      const displayQuery = escapeTelegramHtml(
+        truncateLabel(params.query, queryMaxLen),
+      );
+      lines.push(`Найдено ${params.totalCount} по запросу «${displayQuery}»`);
+    }
+
+    if (params.totalCount > CLARIFY_QUERY_THRESHOLD) {
+      lines.push('Уточните запрос.');
+    }
+
+    lines.push('');
+
+    params.items.forEach((item, index) => {
+      const number = index + 1;
+      const nameKey = item.nomenclature
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+      const isDuplicateName = (nameCounts.get(nameKey) ?? 0) > 1;
+
+      const shortName = escapeTelegramHtml(
+        truncateLabel(item.nomenclature, nameMaxLen),
+      );
+
+      let codeSuffix = '';
+      if (isDuplicateName && item.code) {
+        const cleanCode = item.code.trim();
+        const codeTail =
+          cleanCode.length > 4 ? `…${cleanCode.slice(-4)}` : cleanCode;
+        codeSuffix = ` (код ${escapeTelegramHtml(codeTail)})`;
+      }
+
+      const qtyStr = formatQuantity(item.total_quantity);
+      const expiryStatus = formatExpiryStatus(
+        item.nearest_expiry,
+        todayAlmaty,
+        digestDays,
+      );
+
+      lines.push(`${number}. ${shortName}${codeSuffix}`);
+      lines.push(`   📦 <b>${qtyStr} шт.</b> · ${expiryStatus}`);
+    });
+
+    return lines.join('\n');
+  };
+
+  let currentNameMax = DEFAULT_LIST_NAME_LEN;
+  let currentQueryMax = 120;
+  let text = renderMessage(currentNameMax, currentQueryMax);
+
+  // Следим за лимитом Telegram 4096 символов: уменьшаем длину названий (а затем и запроса)
+  while (
+    text.length > MAX_TELEGRAM_MESSAGE_LEN &&
+    currentNameMax > MIN_LIST_NAME_LEN
+  ) {
+    currentNameMax = Math.max(MIN_LIST_NAME_LEN, currentNameMax - 8);
+    text = renderMessage(currentNameMax, currentQueryMax);
+  }
+
+  while (text.length > MAX_TELEGRAM_MESSAGE_LEN && currentQueryMax > 20) {
+    currentQueryMax = Math.max(20, currentQueryMax - 20);
+    text = renderMessage(currentNameMax, currentQueryMax);
+  }
+
+  return { text, replyMarkup: keyboard };
 }
 
 /**
@@ -312,7 +381,8 @@ export function sortSeriesByExpiryAsc(
 }
 
 /**
- * Форматирует карточку препарата по code (название, код, общий остаток, серии по возрастанию срока, дата обновления).
+ * Форматирует HTML-карточку препарата по code (название, код, общий остаток жирным,
+ * серии по возрастанию срока с жирным остатком и статусом срока, дата обновления).
  */
 export function formatItemCardView(params: {
   nomenclature: string;
@@ -331,51 +401,46 @@ export function formatItemCardView(params: {
   const sorted = sortSeriesByExpiryAsc(params.seriesRows);
   const totalQuantity = sorted.reduce((sum, row) => sum + row.quantity, 0);
 
+  const safeNomenclature = escapeTelegramHtml(params.nomenclature);
+  const safeCode = params.code ? escapeTelegramHtml(params.code) : 'не указан';
+  const safeLastSync = params.lastSync?.trim()
+    ? escapeTelegramHtml(params.lastSync.trim())
+    : 'нет данных';
+
   const headerLines = [
-    `💊 ${params.nomenclature}`,
-    `Код: ${params.code ?? 'не указан'} · Всего: ${formatQuantity(totalQuantity)} шт.`,
+    `💊 <b>${safeNomenclature}</b>`,
+    `Код: ${safeCode} · Всего: <b>${formatQuantity(totalQuantity)} шт.</b>`,
     'Серии (по возрастанию срока):',
   ];
 
-  const footerLines = [
-    '',
-    `Данные на: ${params.lastSync?.trim() ? params.lastSync.trim() : 'нет данных'}`,
-  ];
+  const footerLines = ['', `Данные на: ${safeLastSync}`];
 
   const visibleLimit = Math.min(sorted.length, MAX_CARD_SERIES);
   const seriesBlocks: string[] = [];
 
-  // Резервируем место под заголовок, футер и строку о скрытых сериях
-  const reservedLength =
-    headerLines.join('\n').length + footerLines.join('\n').length + 60;
+  // Резервируем место под заголовок, футер и строку о скрытых сериях с учётом лимита 4096 символов
+  const hiddenSuffixReserve = '\n… и ещё 999 сер. (скрыто)'.length;
+  const baseLength =
+    headerLines.join('\n').length +
+    footerLines.join('\n').length +
+    hiddenSuffixReserve +
+    2;
 
-  let currentLength = reservedLength;
+  let currentLength = baseLength;
 
   for (let i = 0; i < visibleLimit; i += 1) {
     const row = sorted[i];
-    const seriesLabel = formatSeriesDisplay(row.series, showPrices);
-    const { icon, daysLeft } = getExpiryBadge(
+    const seriesLabel = escapeTelegramHtml(
+      formatSeriesDisplay(row.series, showPrices),
+    );
+    const expiryStatus = formatExpiryStatus(
       row.expiry_date,
       todayAlmaty,
       digestDays,
     );
-    const qtyText = `${formatQuantity(row.quantity)} шт.`;
+    const qtyText = formatQuantity(row.quantity);
 
-    const titleLine = icon ? `${icon} ${seriesLabel}` : seriesLabel;
-    let detailLine: string;
-
-    if (!row.expiry_date || daysLeft === null) {
-      detailLine = `   срок не указан · ${qtyText}`;
-    } else {
-      const ruDate = formatExpiryRu(row.expiry_date);
-      if (daysLeft < 0) {
-        detailLine = `   до ${ruDate} (просрочено ${Math.abs(daysLeft)} дн. назад) · ${qtyText}`;
-      } else {
-        detailLine = `   до ${ruDate} (через ${daysLeft} дн.) · ${qtyText}`;
-      }
-    }
-
-    const block = `${titleLine}\n${detailLine}`;
+    const block = `• ${seriesLabel}\n   <b>${qtyText} шт.</b> · ${expiryStatus}`;
     if (
       seriesBlocks.length > 0 &&
       currentLength + block.length + 1 > MAX_TELEGRAM_MESSAGE_LEN

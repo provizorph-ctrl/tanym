@@ -453,11 +453,15 @@ export function createBot(
       try {
         await ctx.editMessageText(view.text, {
           reply_markup: view.replyMarkup,
+          parse_mode: 'HTML',
         });
       } catch (editError) {
         const msg = editError instanceof Error ? editError.message : '';
         if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(view.text, { reply_markup: view.replyMarkup });
+          await ctx.reply(view.text, {
+            reply_markup: view.replyMarkup,
+            parse_mode: 'HTML',
+          });
         }
       }
 
@@ -522,11 +526,15 @@ export function createBot(
       try {
         await ctx.editMessageText(card.text, {
           reply_markup: card.replyMarkup,
+          parse_mode: 'HTML',
         });
       } catch (editError) {
         const msg = editError instanceof Error ? editError.message : '';
         if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(card.text, { reply_markup: card.replyMarkup });
+          await ctx.reply(card.text, {
+            reply_markup: card.replyMarkup,
+            parse_mode: 'HTML',
+          });
         }
       }
 
@@ -613,7 +621,10 @@ export function createBot(
           now: getNow(),
         });
 
-        await ctx.reply(card.text, { reply_markup: card.replyMarkup });
+        await ctx.reply(card.text, {
+          reply_markup: card.replyMarkup,
+          parse_mode: 'HTML',
+        });
         return;
       }
 
@@ -627,7 +638,10 @@ export function createBot(
         now: getNow(),
       });
 
-      await ctx.reply(view.text, { reply_markup: view.replyMarkup });
+      await ctx.reply(view.text, {
+        reply_markup: view.replyMarkup,
+        parse_mode: 'HTML',
+      });
     } catch (error) {
       console.error('Ошибка ручного поиска в Supabase:', error);
       await ctx.reply(
