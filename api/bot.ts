@@ -11,12 +11,21 @@ import {
 } from '../lib/botProfile';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
 import {
+  replaceStock,
   subscribeUser,
   toggleSubscriber,
   unsubscribeUser,
+  type ReplaceStockResult,
 } from '../lib/db';
+import {
+  formatStockUploadReport,
+  parseStockFile,
+  StockImportError,
+  type StockRowInput,
+} from '../lib/stockImport';
 
-const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
+const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ для JSON webhook
+const MAX_STOCK_FILE_BYTES = 20 * 1024 * 1024; // 20 МБ для файлов остатков
 
 /**
  * Хранилище подписок на утреннюю рассылку (изолировано для тестирования).
@@ -29,6 +38,12 @@ export interface SubscriptionStore {
 
 export interface BotDependencies {
   subscriptions?: SubscriptionStore;
+  replaceStock?: (params: {
+    rows: StockRowInput[];
+    uploadedBy: number;
+    force?: boolean;
+  }) => Promise<ReplaceStockResult>;
+  downloadDocument?: (ctx: Context, fileId: string) => Promise<Buffer>;
 }
 
 const defaultSubscriptionStore: SubscriptionStore = {
@@ -36,6 +51,44 @@ const defaultSubscriptionStore: SubscriptionStore = {
   unsubscribeUser: (telegramId) => unsubscribeUser(telegramId),
   toggleSubscriber: (telegramId) => toggleSubscriber(telegramId),
 };
+
+/**
+ * Скачивает документ из Telegram Bot API с проверкой размера до 20 МБ.
+ */
+async function downloadTelegramDocument(
+  ctx: Context,
+  fileId: string,
+  botToken: string,
+): Promise<Buffer> {
+  const fileInfo = await ctx.api.getFile(fileId);
+  if (!fileInfo.file_path) {
+    throw new Error('Telegram не вернул путь к файлу.');
+  }
+  if (fileInfo.file_size && fileInfo.file_size > MAX_STOCK_FILE_BYTES) {
+    throw new StockImportError('Файл превышает допустимый размер 20 МБ.');
+  }
+
+  const downloadUrl = `https://api.telegram.org/file/bot${botToken}/${fileInfo.file_path}`;
+  let response: Response;
+  try {
+    response = await fetch(downloadUrl, {
+      signal: AbortSignal.timeout(25_000),
+    });
+  } catch (networkError) {
+    const reason =
+      networkError instanceof Error ? networkError.message : 'network error';
+    throw new Error(`Сетевая ошибка скачивания файла из Telegram: ${reason}`);
+  }
+  if (!response.ok) {
+    throw new Error(`Ошибка скачивания файла из Telegram: HTTP ${response.status}`);
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  if (arrayBuffer.byteLength > MAX_STOCK_FILE_BYTES) {
+    throw new StockImportError('Файл превышает допустимый размер 20 МБ.');
+  }
+  return Buffer.from(arrayBuffer);
+}
 
 /**
  * Создаёт и настраивает экземпляр grammY-бота с системой доступа,
@@ -48,6 +101,10 @@ export function createBot(
 ): Bot {
   const bot = new Bot(config.botToken);
   const subscriptions = botDeps?.subscriptions ?? defaultSubscriptionStore;
+  const saveStock = botDeps?.replaceStock ?? ((params) => replaceStock(params));
+  const fetchDocument =
+    botDeps?.downloadDocument ??
+    ((ctx, fileId) => downloadTelegramDocument(ctx, fileId, config.botToken));
 
   // Глобальный перехватчик ошибок: бот не падает, пишет ошибку в лог
   // и отвечает пользователю нейтральным сообщением
@@ -151,6 +208,117 @@ export function createBot(
     });
   });
 
+  // Загрузка остатков файлом (.csv или .json до 20 МБ) — только для администраторов
+  bot.on('message:document', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Нет прав на загрузку данных');
+      return;
+    }
+
+    const doc = ctx.message?.document;
+    if (!doc) {
+      return;
+    }
+
+    const fileName = doc.file_name ?? '';
+    const lowerName = fileName.trim().toLowerCase();
+    const isSupportedExt =
+      lowerName.endsWith('.csv') || lowerName.endsWith('.json');
+    if (!isSupportedExt) {
+      await ctx.reply(
+        'Загрузка отклонена: поддерживаются только файлы с расширением .csv или .json.\nСтарые данные остаются без изменений.',
+      );
+      return;
+    }
+
+    if (doc.file_size && doc.file_size > MAX_STOCK_FILE_BYTES) {
+      await ctx.reply(
+        'Загрузка отклонена: размер файла превышает 20 МБ.\nСтарые данные остаются без изменений.',
+      );
+      return;
+    }
+
+    const caption = ctx.message?.caption?.trim() ?? '';
+    const force = /\bforce\b/i.test(caption);
+
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = await fetchDocument(ctx, doc.file_id);
+    } catch (error) {
+      if (error instanceof StockImportError) {
+        await ctx.reply(
+          `Загрузка отклонена: ${error.message}\nСтарые данные остаются без изменений.`,
+        );
+        return;
+      }
+      console.error('Ошибка скачивания документа остатков из Telegram:', error);
+      await ctx.reply(
+        'Не удалось скачать файл из Telegram. Попробуйте отправить его повторно.\nСтарые данные остаются без изменений.',
+      );
+      return;
+    }
+
+    let report;
+    try {
+      report = parseStockFile(fileBuffer, fileName, doc.mime_type);
+    } catch (error) {
+      if (error instanceof StockImportError) {
+        await ctx.reply(
+          `Загрузка отклонена: ${error.message}\nСтарые данные остаются без изменений.`,
+        );
+        return;
+      }
+      console.error('Непредвиденная ошибка разбора файла остатков:', error);
+      await ctx.reply(
+        'Не удалось обработать файл остатков. Проверьте формат файла.\nСтарые данные остаются без изменений.',
+      );
+      return;
+    }
+
+    if (report.rows.length === 0) {
+      await ctx.reply(
+        `Загрузка отклонена: в файле не осталось ни одной позиции с остатком > 0 (строк в файле: ${report.totalSourceRows}, пропущено с ошибками: ${report.skippedCount}, с остатком <= 0: ${report.zeroOrNegativeItems.length}).\nСтарые данные остаются без изменений.`,
+      );
+      return;
+    }
+
+    try {
+      const dbResult = await saveStock({
+        rows: report.rows,
+        uploadedBy: ctx.from.id,
+        force,
+      });
+
+      const reportText = formatStockUploadReport(report, {
+        previousCount: dbResult.previous_count,
+        newCount: dbResult.new_count,
+        lastSync: dbResult.last_sync,
+      });
+      await ctx.reply(reportText);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/DROP_PROTECTION/i.test(msg)) {
+        await ctx.reply(
+          `Загрузка отклонена: новых позиций (${report.rows.length}) меньше 50% от текущего количества в базе.\n` +
+            'Чтобы заменить данные принудительно, отправьте файл заново с подписью (caption) force.\n' +
+            'Старые данные остаются без изменений.',
+        );
+        return;
+      }
+      if (/EMPTY_STOCK/i.test(msg)) {
+        await ctx.reply(
+          'Загрузка отклонена: файл не содержит строк для обновления.\nСтарые данные остаются без изменений.',
+        );
+        return;
+      }
+
+      console.error('Ошибка записи остатков в Supabase (replace_stock):', error);
+      await ctx.reply(
+        'Произошла ошибка при сохранении остатков в базу данных. Старые данные остаются без изменений.',
+      );
+    }
+  });
+
   // Заглушка для прочих сообщений от одобренных пользователей (поиск добавляется на следующем этапе)
   bot.on('message', async (ctx: Context) => {
     await ctx.reply(
@@ -182,13 +350,29 @@ function sendJson(
  */
 async function parseUpdateBody(req: VercelRequest): Promise<Update | null> {
   if (req.body !== undefined && req.body !== null) {
+    if (Buffer.isBuffer(req.body)) {
+      const raw = req.body.toString('utf8').trim();
+      if (!raw) {
+        return null;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as Update) : null;
+    }
     if (typeof req.body === 'string') {
-      const parsed = JSON.parse(req.body) as unknown;
+      const trimmed = req.body.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const parsed = JSON.parse(trimmed) as unknown;
       return parsed && typeof parsed === 'object' ? (parsed as Update) : null;
     }
     if (typeof req.body === 'object') {
       return req.body as Update;
     }
+    return null;
+  }
+
+  if ((req as unknown as { readableEnded?: boolean }).readableEnded) {
     return null;
   }
 
@@ -208,7 +392,10 @@ async function parseUpdateBody(req: VercelRequest): Promise<Update | null> {
     return null;
   }
 
-  const raw = Buffer.concat(chunks).toString('utf8');
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) {
+    return null;
+  }
   const parsed = JSON.parse(raw) as unknown;
   return parsed && typeof parsed === 'object' ? (parsed as Update) : null;
 }

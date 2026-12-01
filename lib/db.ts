@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getConfig } from './config';
+import type { StockRowInput } from './stockImport';
 
 /**
  * Допустимые статусы пользователя в таблице bot_users.
@@ -25,11 +26,30 @@ export interface BotUser {
  */
 export interface StockItem {
   id: number;
+  code: string | null;
   nomenclature: string;
   series: string | null;
   expiry_date: string | null;
   quantity: number | null;
   amount: number | null;
+}
+
+/**
+ * Результат транзакционной замены остатков RPC replace_stock.
+ */
+export interface ReplaceStockResult {
+  previous_count: number;
+  new_count: number;
+  last_sync: string;
+}
+
+/**
+ * Результат отката остатков RPC undo_stock.
+ */
+export interface UndoStockResult {
+  restored_count: number;
+  previous_count: number;
+  restored_from: string | null;
 }
 
 /**
@@ -354,5 +374,48 @@ async function isSubscribedSafe(
   db: SupabaseClient,
 ): Promise<boolean> {
   return isSubscriber(telegramId, db);
+}
+
+/**
+ * Вызывает SQL-функцию replace_stock для транзакционной замены таблицы stock
+ * с созданием резервной копии в stock_backup и записью метаданных в meta.
+ */
+export async function replaceStock(
+  params: {
+    rows: StockRowInput[];
+    uploadedBy: number;
+    force?: boolean;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<ReplaceStockResult> {
+  const { data, error } = await db.rpc('replace_stock', {
+    rows: params.rows,
+    uploaded_by: params.uploadedBy,
+    force: Boolean(params.force),
+  });
+
+  if (error) {
+    throw new Error(`Ошибка replace_stock: ${error.message}`);
+  }
+
+  return data as ReplaceStockResult;
+}
+
+/**
+ * Вызывает SQL-функцию undo_stock, меняющую местами таблицы stock и stock_backup.
+ */
+export async function undoStock(
+  restoredBy: number,
+  db: SupabaseClient = getDb(),
+): Promise<UndoStockResult> {
+  const { data, error } = await db.rpc('undo_stock', {
+    restored_by: restoredBy,
+  });
+
+  if (error) {
+    throw new Error(`Ошибка undo_stock: ${error.message}`);
+  }
+
+  return data as UndoStockResult;
 }
 

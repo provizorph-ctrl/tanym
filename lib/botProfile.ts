@@ -46,6 +46,7 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'users', description: 'Одобренные пользователи' },
   { command: 'block', description: 'Заблокировать пользователя по ID' },
   { command: 'unblock', description: 'Разблокировать пользователя по ID' },
+  { command: 'undo', description: 'Откатить остатки к резервной копии' },
   { command: 'refresh', description: 'Обновить оформление и команды бота' },
 ];
 
@@ -119,6 +120,7 @@ export function buildHelpText(isAdmin: boolean): string {
       '• /users — список одобренных пользователей',
       '• /block ID — заблокировать пользователя по Telegram ID',
       '• /unblock ID — разблокировать и одобрить пользователя по Telegram ID',
+      '• /undo — откатить остатки к резервной копии (повторно — вернуть обратно)',
       '• /refresh — принудительно обновить описание, команды и логотип бота',
     );
   }

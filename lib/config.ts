@@ -70,6 +70,14 @@ export function parseConfig(
     );
   }
 
+  if (parsedUrl.pathname !== '/' && parsedUrl.pathname !== '') {
+    throw new Error(
+      'Переменная SUPABASE_URL должна содержать только базовый URL проекта без пути (например, https://xyz.supabase.co, без /rest/v1 и без ссылки на dashboard).',
+    );
+  }
+
+  const normalizedSupabaseUrl = parsedUrl.origin;
+
   // Разбираем список Telegram ID администраторов через запятую
   const parts = adminIdsRaw
     .split(',')
@@ -106,7 +114,7 @@ export function parseConfig(
   return {
     botToken,
     telegramWebhookSecret,
-    supabaseUrl,
+    supabaseUrl: normalizedSupabaseUrl,
     supabaseServiceRoleKey,
     adminIds,
     adminIdSet: seen,

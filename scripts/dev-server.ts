@@ -11,8 +11,19 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
  * Читает тело запроса с ограничением по размеру и парсит JSON при наличии.
  */
 async function readRequestBody(req: IncomingMessage): Promise<unknown> {
+  const contentType = req.headers['content-type'] ?? '';
   const preParsed = (req as unknown as { body?: unknown }).body;
   if (preParsed !== undefined) {
+    if (Buffer.isBuffer(preParsed)) {
+      const raw = preParsed.toString('utf8');
+      if (!raw) {
+        return undefined;
+      }
+      if (contentType.includes('application/json') || raw.trimStart().startsWith('{')) {
+        return JSON.parse(raw);
+      }
+      return raw;
+    }
     return preParsed;
   }
 
@@ -37,11 +48,47 @@ async function readRequestBody(req: IncomingMessage): Promise<unknown> {
   }
 
   const raw = Buffer.concat(chunks).toString('utf8');
-  const contentType = req.headers['content-type'] ?? '';
   if (contentType.includes('application/json')) {
     return JSON.parse(raw);
   }
   return raw;
+}
+
+/**
+ * Создаёт совместимый с VercelRequest объект поверх IncomingMessage,
+ * не мутируя исходный req (защита от read-only getter свойств в рантайме Vercel).
+ */
+function toVercelRequest(
+  req: IncomingMessage,
+  body: unknown,
+  url: URL,
+): VercelRequest {
+  const existingCookies = (req as unknown as { cookies?: unknown }).cookies;
+  const wrapped = Object.create(req) as VercelRequest;
+  Object.defineProperties(wrapped, {
+    body: {
+      value: body,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    query: {
+      value: Object.fromEntries(url.searchParams.entries()),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    cookies: {
+      value:
+        existingCookies && typeof existingCookies === 'object'
+          ? existingCookies
+          : {},
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+  });
+  return wrapped;
 }
 
 /**
@@ -109,11 +156,7 @@ export async function requestListener(
     }
 
     const body = await readRequestBody(req);
-    const vercelReq = Object.assign(req, {
-      body,
-      query: Object.fromEntries(url.searchParams.entries()),
-      cookies: {},
-    }) as unknown as VercelRequest;
+    const vercelReq = toVercelRequest(req, body, url);
     const vercelRes = toVercelResponse(res);
 
     if (pathname === '/api/bot' || pathname === '/api/bot/') {

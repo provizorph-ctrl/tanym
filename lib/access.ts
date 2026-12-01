@@ -11,10 +11,12 @@ import {
   getBotUser,
   listUsersByStatus,
   setUserDecision,
+  undoStock,
   updateLastAdminNotifiedAt,
   upsertUserStatus,
   type BotUser,
   type BotUserStatus,
+  type UndoStockResult,
 } from './db';
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -62,6 +64,7 @@ export interface AccessDependencies {
     config: AppConfig,
     api: BotSetupApi,
   ) => Promise<ProfileSyncReport>;
+  undoStock?: (restoredBy: number) => Promise<UndoStockResult>;
 }
 
 const defaultStore: AccessStore = {
@@ -329,6 +332,17 @@ export function registerAccessControl(
     const username = ctx.from.username ?? null;
     const existing = await store.getBotUser(userId);
 
+    // Заблокированным пользователям бот не отвечает
+    if (existing?.status === 'blocked') {
+      return;
+    }
+
+    // Отправка документов (CSV/JSON) запрещена всем, кроме администраторов
+    if (ctx.message?.document) {
+      await ctx.reply('Нет прав на загрузку данных');
+      return;
+    }
+
     // Новый пользователь: создаём заявку со статусом pending и уведомляем администраторов
     if (!existing) {
       const nowIso = getNow().toISOString();
@@ -355,11 +369,6 @@ export function registerAccessControl(
       });
 
       await ctx.reply('Заявка отправлена администратору.');
-      return;
-    }
-
-    // Заблокированным пользователям бот не отвечает
-    if (existing.status === 'blocked') {
       return;
     }
 
@@ -580,6 +589,35 @@ export function registerAccessControl(
     await ctx.reply(
       `Пользователь ${targetId} разблокирован и получил доступ (approved).`,
     );
+  });
+
+  bot.command('undo', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    try {
+      const result = deps.undoStock
+        ? await deps.undoStock(ctx.from.id)
+        : await undoStock(ctx.from.id);
+
+      const versionText = result.restored_from?.trim()
+        ? result.restored_from.trim()
+        : 'не указано';
+
+      await ctx.reply(
+        `Данные восстановлены из резервной копии: ${result.restored_count} строк (версия от ${versionText}).\n` +
+          `Предыдущие данные (${result.previous_count} строк) помещены в резервную копию — повторный /undo вернёт их обратно.`,
+      );
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/NO_BACKUP/i.test(msg)) {
+        await ctx.reply('Резервная копия пуста — откатывать нечего.');
+        return;
+      }
+      console.error('Ошибка отката остатков (/undo):', error);
+      await ctx.reply('Не удалось выполнить откат остатков. Попробуйте позже.');
+    }
   });
 
   bot.command('refresh', async (ctx) => {

@@ -16,9 +16,14 @@ import {
 } from './access';
 import type { BotUser, BotUserStatus } from './db';
 import { createBot } from '../api/bot';
-import cronHandler from '../api/cron/digest';
+import { createDigestHandler, parseLastSyncTimestamp, getStaleDays, runDigest } from '../api/cron/digest';
 import botHandler from '../api/bot';
 import requestListener from '../scripts/dev-server';
+import {
+  formatStockUploadReport,
+  parseStockFile,
+  StockImportError,
+} from './stockImport';
 import { getBotLogoSvg, renderBotLogoPng } from './botLogo';
 import {
   ADMIN_COMMANDS,
@@ -255,6 +260,19 @@ test('parseConfig validates missing env vars and ADMIN_IDS', () => {
       parseConfig({
         BOT_TOKEN: 't',
         TELEGRAM_WEBHOOK_SECRET: 's',
+        SUPABASE_URL: 'https://example.supabase.co/rest/v1',
+        SUPABASE_SERVICE_ROLE_KEY: 'k',
+        ADMIN_IDS: '1001',
+        CRON_SECRET: 'c',
+      }),
+    /SUPABASE_URL/,
+  );
+
+  assert.throws(
+    () =>
+      parseConfig({
+        BOT_TOKEN: 't',
+        TELEGRAM_WEBHOOK_SECRET: 's',
         SUPABASE_URL: 'https://example.supabase.co',
         SUPABASE_SERVICE_ROLE_KEY: 'k',
         ADMIN_IDS: '1001,abc',
@@ -266,11 +284,12 @@ test('parseConfig validates missing env vars and ADMIN_IDS', () => {
   const cfg = parseConfig({
     BOT_TOKEN: 't',
     TELEGRAM_WEBHOOK_SECRET: 's',
-    SUPABASE_URL: 'https://example.supabase.co',
+    SUPABASE_URL: 'https://example.supabase.co/',
     SUPABASE_SERVICE_ROLE_KEY: 'k',
     ADMIN_IDS: ' 1001 , 1002, 1001 ',
     CRON_SECRET: 'c',
   });
+  assert.equal(cfg.supabaseUrl, 'https://example.supabase.co');
   assert.deepEqual(cfg.adminIds, [1001, 1002]);
 });
 
@@ -454,6 +473,11 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
       return { res, state };
     }
 
+    const cronHandler = createDigestHandler({
+      getMeta: async () => null,
+      sendMessage: async () => ({}),
+    });
+
     // Cron without header -> 401
     {
       const { res, state } = createMockRes();
@@ -533,11 +557,11 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
         {
           url: '/api/cron/digest',
           method: 'GET',
-          headers: { host: 'localhost', authorization: 'Bearer cron-secret-xyz' },
+          headers: { host: 'localhost', authorization: 'Bearer wrong-secret' },
         } as never,
         res,
       );
-      assert.equal(state.statusCode, 200);
+      assert.equal(state.statusCode, 401);
     }
     {
       const { res, state } = createMockRes();
@@ -559,6 +583,27 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
         res,
       );
       assert.equal(state.statusCode, 404);
+    }
+    // Read-only getter properties on req (e.g. Vercel runtime wrapper) + Buffer body
+    {
+      const { res, state } = createMockRes();
+      const getterReq = {
+        url: '/api/bot',
+        method: 'POST',
+        headers: {
+          host: 'localhost',
+          'content-type': 'application/json',
+          'x-telegram-bot-api-secret-token': 'tg-secret-xyz',
+        },
+        get query() {
+          return {};
+        },
+        get body() {
+          return Buffer.from(JSON.stringify({ hello: 'buffer' }));
+        },
+      };
+      await requestListener(getterReq as never, res);
+      assert.equal(state.statusCode, 400);
     }
   } finally {
     process.env = prevEnv;
@@ -599,6 +644,7 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'users',
       'block',
       'unblock',
+      'undo',
       'refresh',
     ],
   );
@@ -837,5 +883,291 @@ test('approved keyboard, subscription toggle, and /refresh admin command work en
   await bot.handleUpdate(makeMessageUpdate(107, 1001, '/refresh'));
   assert.equal(refreshCalls, 1);
   assert.match(String(calls.at(-1)?.payload.text), /setMyDescription: ok/);
+});
+
+test('stockImport parses CSV (UTF-8, UTF-16, windows-1251, delimiters), deduplicates, filters <=0, and parses JSON', () => {
+  // 1. Пример 1C CSV с кавычками, запятыми и переносами строк внутри поля, пробелами в числах и 0001-01-01
+  const csvSample = [
+    'Код,Номенклатура,Склад,СерияИДанные,СрокГодности,Остаток,Сумма',
+    '00000048855,"1-просветный   катетер\t(F4)",Основной,"В4004, 01.05.27, ИНДИЯ , 19 800,00",2027-05-01,"670,000","13\u00A0266\u00A0000,00"',
+    // Дубликат по code + series + expiry_date -> объединится
+    '00000048855,"1-просветный катетер (F4)",Филиал,"В4004, 01.05.27, ИНДИЯ , 19 800,00",01.05.27,30,500000',
+    // Пустой срок 0001-01-01 и многострочное имя
+    '0000001,"Бинт\nстерильный",Основной,S-1,0001-01-01,10,1500',
+    // Год < 1900 -> null, и остаток <= 0 после объединения
+    '0000002,"Очень длинное наименование лекарственного препарата для проверки обрезки",Основной,S-2,1899-12-31,5,100',
+    '0000002,"Очень длинное наименование лекарственного препарата для проверки обрезки",Основной,S-2,1850-01-01,-5,-100',
+    // Некорректные строки (нет названия, нечисловой остаток)
+    '0000003,"",Основной,S-3,2026-10-10,5,100',
+    '0000004,"Парацетамол",Основной,S-4,2026-10-10T12:00:00,нечисло,100',
+  ].join('\n');
+
+  const csvReport = parseStockFile(Buffer.from(csvSample, 'utf8'), 'stock.csv');
+  assert.equal(csvReport.totalSourceRows, 7);
+  assert.equal(csvReport.mergedDuplicates, 2); // 1 дубль на 48855 и 1 дубль на 0000002
+  assert.equal(csvReport.skippedCount, 2);
+  assert.equal(csvReport.skippedExamples.length, 2);
+  assert.equal(csvReport.loadedRows, 2);
+  assert.equal(csvReport.withoutExpiryCount, 1);
+  assert.equal(csvReport.missingExpiryColumn, false);
+  assert.equal(csvReport.zeroOrNegativeItems.length, 1);
+
+  const first = csvReport.rows[0];
+  assert.equal(first.code, '00000048855');
+  assert.equal(first.nomenclature, '1-просветный катетер (F4)');
+  assert.equal(first.expiry_date, '2027-05-01');
+  assert.equal(first.quantity, 700);
+  assert.equal(first.amount, 13766000);
+
+  const second = csvReport.rows[1];
+  assert.equal(second.nomenclature, 'Бинт стерильный');
+  assert.equal(second.expiry_date, null);
+
+  const reportText = formatStockUploadReport(csvReport, {
+    previousCount: 100,
+    newCount: csvReport.loadedRows,
+    lastSync: '01.12.2026 15:30',
+  });
+  assert.match(reportText, /Объединено дублей: 2/);
+  assert.match(reportText, /Позиций без срока годности: 1/);
+  assert.match(reportText, /проверить в 1С/);
+  assert.match(reportText, /Очень длинное наименование лекарственно…/);
+
+  // 2. Разделитель ';' и отсутствие колонки срока годности
+  const semicolonCsv = 'nomenclature;quantity\n"Аспирин 500 мг";12,5\n';
+  const noExpiryReport = parseStockFile(Buffer.from(semicolonCsv, 'utf8'), 'noexp.csv');
+  assert.equal(noExpiryReport.missingExpiryColumn, true);
+  assert.equal(noExpiryReport.detectedDelimiter, ';');
+  assert.equal(noExpiryReport.rows[0].quantity, 12.5);
+  const warnText = formatStockUploadReport(noExpiryReport, {
+    previousCount: 0,
+    newCount: 1,
+    lastSync: '01.12.2026 15:31',
+  });
+  assert.match(warnText, /отсутствует колонка срока годности/);
+
+  // 3. Кодировка UTF-16 LE BOM и разделитель \t
+  const tsvText = 'Код\tНоменклатура\tОстаток\n1\tНо-шпа\t4\n';
+  const utf16LeBom = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from(tsvText, 'utf16le'),
+  ]);
+  const utf16Report = parseStockFile(utf16LeBom, 'utf16.csv');
+  assert.equal(utf16Report.detectedEncoding, 'utf-16le');
+  assert.equal(utf16Report.detectedDelimiter, '\t');
+  assert.equal(utf16Report.rows[0].nomenclature, 'Но-шпа');
+
+  // 4. Кодировка windows-1251 (байты для "Номенклатура;Остаток\nАнальгин;5")
+  const win1251Bytes = Buffer.from([
+    0xcd, 0xee, 0xec, 0xe5, 0xed, 0xea, 0xeb, 0xe0, 0xf2, 0xf3, 0xf0, 0xe0, 0x3b,
+    0xce, 0xf1, 0xf2, 0xe0, 0xf2, 0xee, 0xea, 0x0a,
+    0xc0, 0xed, 0xe0, 0xeb, 0xfc, 0xe3, 0xe8, 0xed, 0x3b, 0x35,
+  ]);
+  const winReport = parseStockFile(win1251Bytes, 'win1251.csv');
+  assert.equal(winReport.detectedEncoding, 'windows-1251');
+  assert.equal(winReport.rows[0].nomenclature, 'Анальгин');
+  assert.equal(winReport.rows[0].quantity, 5);
+
+  // 5. Нехватка обязательной колонки -> StockImportError с найденными заголовками
+  assert.throws(
+    () => parseStockFile(Buffer.from('Код,Склад\n1,Аптека\n', 'utf8'), 'bad.csv'),
+    (err: unknown) =>
+      err instanceof StockImportError &&
+      err.message.includes('Код, Склад') &&
+      err.message.includes('Номенклатура'),
+  );
+
+  // 6. JSON-массив проходит через ту же очистку
+  const jsonPayload = JSON.stringify([
+    {
+      Код: '007',
+      Номенклатура: 'Ибупрофен   400',
+      СерияИДанные: 'A1',
+      СрокГодности: '15.08.2028',
+      Остаток: '1 200,5',
+      Сумма: '50 000,25',
+    },
+  ]);
+  const jsonReport = parseStockFile(Buffer.from(jsonPayload, 'utf8'), 'stock.json');
+  assert.equal(jsonReport.loadedRows, 1);
+  assert.equal(jsonReport.rows[0].expiry_date, '2028-08-15');
+  assert.equal(jsonReport.rows[0].quantity, 1200.5);
+  assert.equal(jsonReport.rows[0].amount, 50000.25);
+});
+
+test('document upload RBAC, force caption, /undo command, and cron stale reminder', async () => {
+  const config = makeTestConfig({ adminIds: [1001, 1002] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+  await store.upsertUserStatus({
+    telegramId: 5002,
+    status: 'blocked',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+
+  const csvBytes = Buffer.from('Номенклатура,Остаток\nАспирин,10\n', 'utf8');
+  let dropProtectionActive = true;
+  let lastForceFlag: boolean | undefined;
+  let backupAvailable = true;
+
+  const bot = createBot(
+    config,
+    {
+      store,
+      undoStock: async () => {
+        if (!backupAvailable) {
+          throw new Error('Ошибка undo_stock: NO_BACKUP: Резервная копия пуста');
+        }
+        return {
+          restored_count: 150,
+          previous_count: 10,
+          restored_from: '30.11.2026 08:15',
+        };
+      },
+    },
+    {
+      downloadDocument: async () => csvBytes,
+      replaceStock: async (params) => {
+        lastForceFlag = params.force;
+        if (dropProtectionActive && !params.force) {
+          throw new Error(
+            'Ошибка replace_stock: DROP_PROTECTION: Новых строк меньше 50%',
+          );
+        }
+        return {
+          previous_count: 100,
+          new_count: params.rows.length,
+          last_sync: '01.12.2026 16:00',
+        };
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  function makeDocumentUpdate(
+    updateId: number,
+    userId: number,
+    fileName = 'stock.csv',
+    caption?: string,
+  ) {
+    return {
+      update_id: updateId,
+      message: {
+        message_id: updateId,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: userId, type: 'private' as const, first_name: 'User' },
+        from: { id: userId, is_bot: false, first_name: 'User' },
+        caption,
+        document: {
+          file_id: `file_${updateId}`,
+          file_unique_id: `uniq_${updateId}`,
+          file_name: fileName,
+          mime_type: 'text/csv',
+          file_size: csvBytes.length,
+        },
+      },
+    };
+  }
+
+  // 1. Одобренный (не админ) и гость получают «Нет прав на загрузку данных», blocked молчит
+  calls.length = 0;
+  await bot.handleUpdate(makeDocumentUpdate(200, 5001));
+  assert.equal(calls.at(-1)?.payload.text, 'Нет прав на загрузку данных');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeDocumentUpdate(201, 6001));
+  assert.equal(calls.at(-1)?.payload.text, 'Нет прав на загрузку данных');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeDocumentUpdate(202, 5002));
+  assert.equal(calls.length, 0);
+
+  // 2. Админ присылает файл без force -> срабатывает DROP_PROTECTION
+  calls.length = 0;
+  await bot.handleUpdate(makeDocumentUpdate(203, 1001, 'stock.csv'));
+  assert.equal(lastForceFlag, false);
+  assert.match(String(calls.at(-1)?.payload.text), /меньше 50%/);
+  assert.match(String(calls.at(-1)?.payload.text), /force/);
+
+  // 3. Админ присылает тот же файл с caption "force" -> обновление проходит и приходит отчёт
+  calls.length = 0;
+  await bot.handleUpdate(makeDocumentUpdate(204, 1001, 'stock.csv', 'force'));
+  assert.equal(lastForceFlag, true);
+  assert.match(String(calls.at(-1)?.payload.text), /Остатки успешно обновлены/);
+
+  // 4. Команда /undo запрещена не-админу, админ откатывает и получает количество и время
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(205, 5001, '/undo'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(206, 1001, '/undo'));
+  assert.match(String(calls.at(-1)?.payload.text), /150 строк/);
+  assert.match(String(calls.at(-1)?.payload.text), /30\.11\.2026 08:15/);
+
+  backupAvailable = false;
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(207, 1001, '/undo'));
+  assert.match(String(calls.at(-1)?.payload.text), /Резервная копия пуста/);
+
+  // 5. Cron digest: напоминание админам, если last_sync старше 2 дней
+  const parsedAlmaty = parseLastSyncTimestamp(null, '28.11.2026 08:00');
+  assert.ok(parsedAlmaty);
+  assert.equal(
+    getStaleDays(parsedAlmaty, new Date('2026-12-01T09:00:00+05:00')),
+    3,
+  );
+
+  const sentReminders: Array<{ chatId: number; text: string }> = [];
+  const staleResult = await runDigest({
+    config,
+    now: () => new Date('2026-12-01T08:00:00Z'),
+    getMeta: async (key) => (key === 'last_sync_iso' ? '2026-11-28T03:00:00Z' : null),
+    sendMessage: async (chatId, text) => {
+      sentReminders.push({ chatId, text });
+    },
+  });
+  assert.equal(staleResult.staleDays, 3);
+  assert.equal(staleResult.notifiedAdmins, 2);
+  assert.equal(
+    sentReminders[0].text,
+    'Данные не обновлялись 3 дней, пришлите свежий файл',
+  );
+
+  sentReminders.length = 0;
+  const freshResult = await runDigest({
+    config,
+    now: () => new Date('2026-12-01T08:00:00Z'),
+    getMeta: async (key) => (key === 'last_sync_iso' ? '2026-11-30T10:00:00Z' : null),
+    sendMessage: async (chatId, text) => {
+      sentReminders.push({ chatId, text });
+    },
+  });
+  assert.equal(freshResult.staleDays, null);
+  assert.equal(freshResult.notifiedAdmins, 0);
+  assert.equal(sentReminders.length, 0);
 });
 
