@@ -1,0 +1,574 @@
+import { InlineKeyboard, type Bot, type Context } from 'grammy';
+import { getConfig, type AppConfig } from './config';
+import {
+  createPendingUser,
+  getBotUser,
+  listUsersByStatus,
+  setUserDecision,
+  updateLastAdminNotifiedAt,
+  upsertUserStatus,
+  type BotUser,
+  type BotUserStatus,
+} from './db';
+
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Интерфейс хранилища пользователей для удобства тестирования и изоляции БД.
+ */
+export interface AccessStore {
+  getBotUser(telegramId: number): Promise<BotUser | null>;
+  createPendingUser(params: {
+    telegramId: number;
+    firstName: string | null;
+    username: string | null;
+    notifiedAt: string;
+  }): Promise<BotUser>;
+  updateLastAdminNotifiedAt(params: {
+    telegramId: number;
+    firstName: string | null;
+    username: string | null;
+    notifiedAt: string;
+  }): Promise<void>;
+  setUserDecision(params: {
+    telegramId: number;
+    status: 'approved' | 'blocked';
+    decidedBy: number;
+    decidedAt: string;
+  }): Promise<BotUser | null>;
+  upsertUserStatus(params: {
+    telegramId: number;
+    status: 'approved' | 'blocked';
+    decidedBy: number;
+    decidedAt: string;
+  }): Promise<BotUser>;
+  listUsersByStatus(status: BotUserStatus, limit?: number): Promise<BotUser[]>;
+}
+
+/**
+ * Зависимости модуля доступа (по умолчанию используются боевые config, db и Date).
+ */
+export interface AccessDependencies {
+  getConfig?: () => AppConfig;
+  store?: AccessStore;
+  now?: () => Date;
+}
+
+const defaultStore: AccessStore = {
+  getBotUser: (telegramId) => getBotUser(telegramId),
+  createPendingUser: (params) => createPendingUser(params),
+  updateLastAdminNotifiedAt: (params) => updateLastAdminNotifiedAt(params),
+  setUserDecision: (params) => setUserDecision(params),
+  upsertUserStatus: (params) => upsertUserStatus(params),
+  listUsersByStatus: (status, limit) => listUsersByStatus(status, limit),
+};
+
+/**
+ * Экранирует спецсимволы для безопасного вывода в режиме parse_mode: 'HTML'.
+ */
+export function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * Форматирует отображение пользователя для сообщений администраторам (HTML).
+ */
+export function formatUserHtml(user: {
+  telegram_id: number;
+  first_name?: string | null;
+  username?: string | null;
+}): string {
+  const name = user.first_name?.trim()
+    ? escapeHtml(user.first_name.trim())
+    : 'Без имени';
+  const usernamePart = user.username?.trim()
+    ? `@${escapeHtml(user.username.trim())}`
+    : 'без username';
+
+  return `${name} (${usernamePart}, ID: <code>${user.telegram_id}</code>)`;
+}
+
+/**
+ * Форматирует компактную подпись пользователя для текста инлайн-кнопки.
+ */
+function formatButtonLabel(user: BotUser): string {
+  const base = user.first_name?.trim() || (user.username ? `@${user.username}` : `ID ${user.telegram_id}`);
+  const trimmed = base.length > 24 ? `${base.slice(0, 21)}...` : base;
+  return `${trimmed} (${user.telegram_id})`;
+}
+
+/**
+ * Проверяет, прошло ли не менее 24 часов с последнего уведомления администраторов.
+ */
+export function shouldNotifyAdmins(
+  lastNotifiedAt: string | null,
+  now: Date = new Date(),
+): boolean {
+  if (!lastNotifiedAt) {
+    return true;
+  }
+
+  const lastTime = Date.parse(lastNotifiedAt);
+  if (Number.isNaN(lastTime)) {
+    return true;
+  }
+
+  return now.getTime() - lastTime >= ONE_DAY_MS;
+}
+
+/**
+ * Извлекает положительный Telegram ID из аргумента команды (/block ID, /unblock ID).
+ */
+export function parseCommandTargetId(text: string | undefined): number | null {
+  if (!text) {
+    return null;
+  }
+
+  const parts = text.trim().split(/\s+/);
+  if (parts.length < 2) {
+    return null;
+  }
+
+  const rawId = parts[1];
+  if (!/^\d+$/.test(rawId)) {
+    return null;
+  }
+
+  const id = Number(rawId);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    return null;
+  }
+
+  return id;
+}
+
+/**
+ * Разбирает callback_data вида access:<action>:<telegramId>.
+ */
+export function parseAccessCallbackData(
+  data: string | undefined,
+): { action: 'approve' | 'reject' | 'block'; telegramId: number } | null {
+  if (!data) {
+    return null;
+  }
+
+  const match = /^access:(approve|reject|block):(\d+)$/.exec(data);
+  if (!match) {
+    return null;
+  }
+
+  const telegramId = Number(match[2]);
+  if (!Number.isSafeInteger(telegramId) || telegramId <= 0) {
+    return null;
+  }
+
+  return {
+    action: match[1] as 'approve' | 'reject' | 'block',
+    telegramId,
+  };
+}
+
+/**
+ * Собирает текст и клавиатуру со списком одобренных пользователей и кнопкой «Заблокировать».
+ */
+export function buildUsersView(users: BotUser[]): {
+  text: string;
+  replyMarkup?: InlineKeyboard;
+} {
+  if (users.length === 0) {
+    return { text: 'Одобренных пользователей пока нет.' };
+  }
+
+  const keyboard = new InlineKeyboard();
+  const lines = users.map((user, index) => {
+    keyboard.text(`Заблокировать: ${formatButtonLabel(user)}`, `access:block:${user.telegram_id}`).row();
+    return `${index + 1}. ${formatUserHtml(user)}`;
+  });
+
+  return {
+    text: `<b>Одобренные пользователи (${users.length}):</b>\n\n${lines.join('\n')}`,
+    replyMarkup: keyboard,
+  };
+}
+
+/**
+ * Собирает текст и клавиатуру со списком ожидающих заявок.
+ */
+export function buildPendingView(users: BotUser[]): {
+  text: string;
+  replyMarkup?: InlineKeyboard;
+} {
+  if (users.length === 0) {
+    return { text: 'Ожидающих заявок нет.' };
+  }
+
+  const keyboard = new InlineKeyboard();
+  const lines = users.map((user, index) => {
+    const label = formatButtonLabel(user);
+    keyboard
+      .text(`Одобрить: ${label}`, `access:approve:${user.telegram_id}`)
+      .text(`Отклонить: ${label}`, `access:reject:${user.telegram_id}`)
+      .row();
+    return `${index + 1}. ${formatUserHtml(user)}`;
+  });
+
+  return {
+    text: `<b>Ожидающие заявки (${users.length}):</b>\n\n${lines.join('\n')}`,
+    replyMarkup: keyboard,
+  };
+}
+
+/**
+ * Рассылает всем администраторам уведомление о новой заявке с кнопками одобрения и отклонения.
+ */
+async function notifyAdminsAboutRequest(
+  bot: Bot,
+  adminIds: number[],
+  user: {
+    telegram_id: number;
+    first_name: string | null;
+    username: string | null;
+  },
+): Promise<void> {
+  const firstName = user.first_name?.trim()
+    ? escapeHtml(user.first_name.trim())
+    : 'Без имени';
+  const usernameText = user.username?.trim()
+    ? `@${escapeHtml(user.username.trim())}`
+    : 'не указан';
+
+  const message =
+    `<b>Новая заявка на доступ к боту</b>\n` +
+    `Имя: ${firstName}\n` +
+    `Username: ${usernameText}\n` +
+    `ID: <code>${user.telegram_id}</code>`;
+
+  const keyboard = new InlineKeyboard()
+    .text('Одобрить', `access:approve:${user.telegram_id}`)
+    .text('Отклонить', `access:reject:${user.telegram_id}`);
+
+  await Promise.allSettled(
+    adminIds.map(async (adminId) => {
+      try {
+        await bot.api.sendMessage(adminId, message, {
+          parse_mode: 'HTML',
+          reply_markup: keyboard,
+        });
+      } catch (error) {
+        console.error(
+          `Не удалось отправить уведомление администратору ${adminId}:`,
+          error,
+        );
+      }
+    }),
+  );
+}
+
+/**
+ * Регистрирует middleware контроля доступа, обработчики инлайн-кнопок и команды администратора.
+ */
+export function registerAccessControl(
+  bot: Bot,
+  deps: AccessDependencies = {},
+): void {
+  const resolveConfig = deps.getConfig ?? getConfig;
+  const store = deps.store ?? defaultStore;
+  const getNow = deps.now ?? (() => new Date());
+
+  // 1. Middleware проверки доступа для всех входящих обновлений
+  bot.use(async (ctx, next) => {
+    if (!ctx.from) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const userId = ctx.from.id;
+    const isAdmin = config.adminIdSet.has(userId);
+
+    // Обработка нажатий инлайн-кнопок разрешена только администраторам
+    if (ctx.callbackQuery) {
+      if (!isAdmin) {
+        const existing = await store.getBotUser(userId);
+        if (existing?.status === 'blocked') {
+          return;
+        }
+        await ctx
+          .answerCallbackQuery({
+            text: 'Действие доступно только администраторам.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      await next();
+      return;
+    }
+
+    // Администраторы из ADMIN_IDS всегда имеют доступ
+    if (isAdmin) {
+      await next();
+      return;
+    }
+
+    const firstName = ctx.from.first_name ?? null;
+    const username = ctx.from.username ?? null;
+    const existing = await store.getBotUser(userId);
+
+    // Новый пользователь: создаём заявку со статусом pending и уведомляем администраторов
+    if (!existing) {
+      const nowIso = getNow().toISOString();
+      const created = await store.createPendingUser({
+        telegramId: userId,
+        firstName,
+        username,
+        notifiedAt: nowIso,
+      });
+
+      if (created.status === 'blocked') {
+        return;
+      }
+
+      if (created.status === 'approved') {
+        await next();
+        return;
+      }
+
+      await notifyAdminsAboutRequest(bot, config.adminIds, {
+        telegram_id: userId,
+        first_name: firstName,
+        username,
+      });
+
+      await ctx.reply('Заявка отправлена администратору.');
+      return;
+    }
+
+    // Заблокированным пользователям бот не отвечает
+    if (existing.status === 'blocked') {
+      return;
+    }
+
+    // Повторное обращение от pending-пользователя: уведомляем админов не чаще раза в сутки
+    if (existing.status === 'pending') {
+      const currentNow = getNow();
+      if (shouldNotifyAdmins(existing.last_admin_notified_at, currentNow)) {
+        const nowIso = currentNow.toISOString();
+        await store.updateLastAdminNotifiedAt({
+          telegramId: userId,
+          firstName,
+          username,
+          notifiedAt: nowIso,
+        });
+
+        await notifyAdminsAboutRequest(bot, config.adminIds, {
+          telegram_id: userId,
+          first_name: firstName,
+          username,
+        });
+      }
+
+      await ctx.reply('Заявка на рассмотрении.');
+      return;
+    }
+
+    // Пользователи со статусом approved проходят к основным обработчикам бота
+    if (existing.status === 'approved') {
+      await next();
+    }
+  });
+
+  // 2. Обработка инлайн-кнопок «Одобрить», «Отклонить» и «Заблокировать» (только для админов)
+  bot.callbackQuery(/^access:(approve|reject|block):(\d+)$/, async (ctx) => {
+    const config = resolveConfig();
+    const adminId = ctx.from.id;
+
+    if (!config.adminIdSet.has(adminId)) {
+      return;
+    }
+
+    const parsed = parseAccessCallbackData(ctx.callbackQuery.data);
+    if (!parsed) {
+      await ctx.answerCallbackQuery({ text: 'Некорректные данные кнопки.' });
+      return;
+    }
+
+    const nowIso = getNow().toISOString();
+
+    if (parsed.action === 'approve' || parsed.action === 'reject') {
+      const targetStatus =
+        parsed.action === 'approve' ? 'approved' : 'blocked';
+
+      const updated = await store.setUserDecision({
+        telegramId: parsed.telegramId,
+        status: targetStatus,
+        decidedBy: adminId,
+        decidedAt: nowIso,
+      });
+
+      const userLabel = updated
+        ? formatUserHtml(updated)
+        : `ID: <code>${parsed.telegramId}</code>`;
+      const verdictText =
+        parsed.action === 'approve' ? 'Одобрено' : 'Отклонено';
+
+      try {
+        await ctx.editMessageText(`${verdictText}: ${userLabel}`, {
+          parse_mode: 'HTML',
+        });
+      } catch (error) {
+        console.error('Ошибка редактирования сообщения администратора:', error);
+      }
+
+      await ctx
+        .answerCallbackQuery({ text: verdictText })
+        .catch(() => {});
+
+      const userNotice =
+        parsed.action === 'approve'
+          ? 'Ваша заявка одобрена! Отправьте /start для начала работы.'
+          : 'Ваша заявка отклонена администратором.';
+
+      try {
+        await bot.api.sendMessage(parsed.telegramId, userNotice);
+      } catch (error) {
+        console.error(
+          `Не удалось уведомить пользователя ${parsed.telegramId} о решении:`,
+          error,
+        );
+      }
+
+      return;
+    }
+
+    // Действие block из списка /users
+    if (config.adminIdSet.has(parsed.telegramId)) {
+      await ctx.answerCallbackQuery({
+        text: 'Нельзя заблокировать администратора из ADMIN_IDS.',
+        show_alert: true,
+      });
+      return;
+    }
+
+    const updated = await store.setUserDecision({
+      telegramId: parsed.telegramId,
+      status: 'blocked',
+      decidedBy: adminId,
+      decidedAt: nowIso,
+    });
+
+    const remainingUsers = await store.listUsersByStatus('approved');
+    const view = buildUsersView(remainingUsers);
+    const blockedLabel = updated
+      ? formatUserHtml(updated)
+      : `ID: <code>${parsed.telegramId}</code>`;
+
+    try {
+      await ctx.editMessageText(
+        `Заблокирован: ${blockedLabel}\n\n${view.text}`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: view.replyMarkup,
+        },
+      );
+    } catch (error) {
+      console.error('Ошибка обновления списка /users после блокировки:', error);
+    }
+
+    await ctx
+      .answerCallbackQuery({ text: 'Пользователь заблокирован' })
+      .catch(() => {});
+  });
+
+  // 3. Команды только для администраторов
+  async function ensureAdmin(ctx: Context): Promise<boolean> {
+    const config = resolveConfig();
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return false;
+    }
+    return true;
+  }
+
+  bot.command('users', async (ctx) => {
+    if (!(await ensureAdmin(ctx))) {
+      return;
+    }
+
+    const approvedUsers = await store.listUsersByStatus('approved');
+    const view = buildUsersView(approvedUsers);
+
+    await ctx.reply(view.text, {
+      parse_mode: 'HTML',
+      reply_markup: view.replyMarkup,
+    });
+  });
+
+  bot.command('pending', async (ctx) => {
+    if (!(await ensureAdmin(ctx))) {
+      return;
+    }
+
+    const pendingUsers = await store.listUsersByStatus('pending');
+    const view = buildPendingView(pendingUsers);
+
+    await ctx.reply(view.text, {
+      parse_mode: 'HTML',
+      reply_markup: view.replyMarkup,
+    });
+  });
+
+  bot.command('block', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const targetId = parseCommandTargetId(ctx.message?.text);
+    if (!targetId) {
+      await ctx.reply('Укажите корректный Telegram ID. Пример: /block 123456789');
+      return;
+    }
+
+    if (config.adminIdSet.has(targetId)) {
+      await ctx.reply('Нельзя заблокировать администратора из ADMIN_IDS.');
+      return;
+    }
+
+    await store.upsertUserStatus({
+      telegramId: targetId,
+      status: 'blocked',
+      decidedBy: ctx.from.id,
+      decidedAt: getNow().toISOString(),
+    });
+
+    await ctx.reply(`Пользователь ${targetId} заблокирован.`);
+  });
+
+  bot.command('unblock', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    const targetId = parseCommandTargetId(ctx.message?.text);
+    if (!targetId) {
+      await ctx.reply('Укажите корректный Telegram ID. Пример: /unblock 123456789');
+      return;
+    }
+
+    await store.upsertUserStatus({
+      telegramId: targetId,
+      status: 'approved',
+      decidedBy: ctx.from.id,
+      decidedAt: getNow().toISOString(),
+    });
+
+    await ctx.reply(
+      `Пользователь ${targetId} разблокирован и получил доступ (approved).`,
+    );
+  });
+}

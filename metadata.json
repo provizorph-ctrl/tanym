@@ -1,0 +1,6 @@
+{
+  "name": "Pharmacy Telegram Bot",
+  "description": "Скелет Telegram-бота-справочника для аптеки на Vercel Functions и Supabase с системой доступа.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
