@@ -7,8 +7,7 @@
     "node": "26.x"
   },
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "tsx server.ts",
+    "dev": "tsx scripts/dev-server.ts",
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "test": "tsx --test lib/*.test.ts api/*.test.ts"

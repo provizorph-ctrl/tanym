@@ -395,6 +395,12 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
         writableEnded: false,
       };
       const res = {
+        get statusCode() {
+          return state.statusCode;
+        },
+        set statusCode(code: number) {
+          state.statusCode = code;
+        },
         get writableEnded() {
           return state.writableEnded;
         },
@@ -415,7 +421,14 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
           state.writableEnded = true;
           return res;
         },
-        end() {
+        end(chunk?: unknown) {
+          if (typeof chunk === 'string') {
+            try {
+              state.body = JSON.parse(chunk);
+            } catch {
+              state.body = chunk;
+            }
+          }
           state.writableEnded = true;
           return res;
         },
@@ -469,6 +482,21 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
         res,
       );
       assert.equal(state.statusCode, 401);
+    }
+
+    // Bot webhook valid secret with raw stream missing update_id -> 400
+    {
+      const { Readable } = await import('node:stream');
+      const { res, state } = createMockRes();
+      const rawReq = Object.assign(
+        Readable.from([Buffer.from(JSON.stringify({ hello: 'world' }))]),
+        {
+          method: 'POST',
+          headers: { 'x-telegram-bot-api-secret-token': 'tg-secret-xyz' },
+        },
+      );
+      await botHandler(rawReq as unknown as VercelRequest, res);
+      assert.equal(state.statusCode, 400);
     }
   } finally {
     process.env = prevEnv;

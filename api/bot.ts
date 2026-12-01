@@ -1,7 +1,11 @@
+import type { ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Bot, webhookCallback, type Context } from 'grammy';
+import { Bot, type Context } from 'grammy';
+import type { Update } from 'grammy/types';
 import { registerAccessControl, type AccessDependencies } from '../lib/access';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
+
+const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
 
 /**
  * Создаёт и настраивает экземпляр grammY-бота с системой доступа,
@@ -89,63 +93,76 @@ export function createBot(
 }
 
 /**
- * Адаптер Vercel Serverless Functions (req.body уже распарсен платформой) для grammY webhookCallback.
+ * Безопасно отправляет JSON-ответ, работая как с VercelResponse, так и с обычным ServerResponse.
  */
-function vercelWebhookAdapter(req: VercelRequest, res: VercelResponse) {
-  const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
-  const parsedBody =
-    typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+function sendJson(
+  res: VercelResponse | ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  if (res.writableEnded) {
+    return;
+  }
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(body));
+}
 
-  return {
-    update: parsedBody,
-    header: Array.isArray(secretHeader) ? secretHeader[0] : secretHeader,
-    end: () => {
-      if (!res.writableEnded) {
-        res.status(200).end();
-      }
-    },
-    respond: (json: string) => {
-      if (!res.writableEnded) {
-        res.status(200).setHeader('Content-Type', 'application/json').send(json);
-      }
-    },
-    unauthorized: () => {
-      if (!res.writableEnded) {
-        res.status(401).json({ error: 'Unauthorized' });
-      }
-    },
-  };
+/**
+ * Читает и парсит JSON-обновление Telegram из req.body либо напрямую из потока запроса.
+ */
+async function parseUpdateBody(req: VercelRequest): Promise<Update | null> {
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === 'string') {
+      const parsed = JSON.parse(req.body) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as Update) : null;
+    }
+    if (typeof req.body === 'object') {
+      return req.body as Update;
+    }
+    return null;
+  }
+
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      throw new Error('Request body too large');
+    }
+    chunks.push(buf);
+  }
+
+  if (chunks.length === 0) {
+    return null;
+  }
+
+  const raw = Buffer.concat(chunks).toString('utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  return parsed && typeof parsed === 'object' ? (parsed as Update) : null;
 }
 
 let cachedBot: Bot | null = null;
-let cachedHandler:
-  | ((req: VercelRequest, res: VercelResponse) => Promise<void>)
-  | null = null;
+let botInitPromise: Promise<void> | null = null;
 
 /**
- * Ленивая инициализация бота и webhook-обработчика,
- * чтобы ошибки конфигурации корректно логировались внутри try/catch.
+ * Возвращает инициализированный экземпляр бота (кешируется между вызовами).
  */
-function getWebhookHandler(): (
-  req: VercelRequest,
-  res: VercelResponse,
-) => Promise<void> {
-  if (!cachedBot || !cachedHandler) {
-    const config = getConfig();
+async function getInitializedBot(config: AppConfig): Promise<Bot> {
+  if (!cachedBot) {
     cachedBot = createBot(config);
-    const cb = webhookCallback(cachedBot, vercelWebhookAdapter, {
-      secretToken: config.telegramWebhookSecret,
-    });
-    const handlerFn = async (
-      req: VercelRequest,
-      res: VercelResponse,
-    ): Promise<void> => {
-      await cb(req, res);
-    };
-    cachedHandler = handlerFn;
-    return handlerFn;
   }
-  return cachedHandler;
+  if (!botInitPromise) {
+    botInitPromise = cachedBot.init().catch((error) => {
+      // При временной ошибке сети сбрасываем promise, чтобы следующий запрос мог повторить init()
+      botInitPromise = null;
+      throw error;
+    });
+  }
+  await botInitPromise;
+  return cachedBot;
 }
 
 /**
@@ -156,7 +173,7 @@ export default async function handler(
   res: VercelResponse,
 ): Promise<void> {
   if (req.method !== 'POST') {
-    res.status(405).json({ error: 'Method Not Allowed' });
+    sendJson(res, 405, { error: 'Method Not Allowed' });
     return;
   }
 
@@ -168,21 +185,33 @@ export default async function handler(
     const actualSecret = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
 
     if (!timingSafeEqualStrings(actualSecret, config.telegramWebhookSecret)) {
-      res.status(401).json({ error: 'Unauthorized' });
+      console.warn(
+        'Отклонён запрос /api/bot: неверный или отсутствует заголовок X-Telegram-Bot-Api-Secret-Token',
+      );
+      sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
 
-    if (!req.body || (typeof req.body !== 'object' && typeof req.body !== 'string')) {
-      res.status(400).json({ error: 'Invalid request body' });
+    let update: Update | null = null;
+    try {
+      update = await parseUpdateBody(req);
+    } catch (parseError) {
+      console.error('Ошибка разбора тела запроса /api/bot:', parseError);
+      sendJson(res, 400, { error: 'Invalid JSON body' });
       return;
     }
 
-    const webhookHandler = getWebhookHandler();
-    await webhookHandler(req, res);
+    if (!update || typeof update.update_id !== 'number') {
+      sendJson(res, 400, { error: 'Invalid Telegram update payload' });
+      return;
+    }
+
+    const bot = await getInitializedBot(config);
+    await bot.handleUpdate(update);
+
+    sendJson(res, 200, { ok: true });
   } catch (error) {
     console.error('Критическая ошибка в webhook /api/bot:', error);
-    if (!res.writableEnded) {
-      res.status(500).json({ error: 'Internal Server Error' });
-    }
+    sendJson(res, 500, { error: 'Internal Server Error' });
   }
 }

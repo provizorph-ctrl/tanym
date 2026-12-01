@@ -1,5 +1,22 @@
+import type { ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getConfig, timingSafeEqualStrings } from '../../lib/config';
+
+/**
+ * Безопасно отправляет JSON-ответ, работая как с VercelResponse, так и с обычным ServerResponse.
+ */
+function sendJson(
+  res: VercelResponse | ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  if (res.writableEnded) {
+    return;
+  }
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.end(JSON.stringify(body));
+}
 
 /**
  * Извлекает Bearer-токен из заголовка Authorization.
@@ -25,7 +42,7 @@ export default async function handler(
   res: VercelResponse,
 ): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'POST') {
-    res.status(405).json({ error: 'Method Not Allowed' });
+    sendJson(res, 405, { error: 'Method Not Allowed' });
     return;
   }
 
@@ -34,18 +51,16 @@ export default async function handler(
     const token = extractBearerToken(req.headers.authorization);
 
     if (!timingSafeEqualStrings(token, config.cronSecret)) {
-      res.status(401).json({ error: 'Unauthorized' });
+      sendJson(res, 401, { error: 'Unauthorized' });
       return;
     }
 
-    res.status(200).json({
+    sendJson(res, 200, {
       ok: true,
       message: 'Заглушка утренней рассылки выполнена',
     });
   } catch (error) {
     console.error('Ошибка выполнения cron /api/cron/digest:', error);
-    if (!res.writableEnded) {
-      res.status(500).json({ error: 'Internal Server Error' });
-    }
+    sendJson(res, 500, { error: 'Internal Server Error' });
   }
 }

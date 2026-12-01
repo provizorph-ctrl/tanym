@@ -12,6 +12,6 @@
     "resolveJsonModule": true,
     "noEmit": true
   },
-  "include": ["api/**/*.ts", "lib/**/*.ts", "server.ts"],
+  "include": ["api/**/*.ts", "lib/**/*.ts", "scripts/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

@@ -1,7 +1,7 @@
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import botHandler from './api/bot';
-import digestHandler from './api/cron/digest';
+import botHandler from '../api/bot';
+import digestHandler from '../api/cron/digest';
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
