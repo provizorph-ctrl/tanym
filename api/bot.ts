@@ -3,19 +3,51 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Bot, type Context } from 'grammy';
 import type { Update } from 'grammy/types';
 import { registerAccessControl, type AccessDependencies } from '../lib/access';
+import {
+  buildHelpText,
+  buildStartText,
+  createMainKeyboard,
+  KEYBOARD_BUTTONS,
+} from '../lib/botProfile';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
+import {
+  subscribeUser,
+  toggleSubscriber,
+  unsubscribeUser,
+} from '../lib/db';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
 
 /**
+ * Хранилище подписок на утреннюю рассылку (изолировано для тестирования).
+ */
+export interface SubscriptionStore {
+  subscribeUser(telegramId: number): Promise<void>;
+  unsubscribeUser(telegramId: number): Promise<void>;
+  toggleSubscriber(telegramId: number): Promise<boolean>;
+}
+
+export interface BotDependencies {
+  subscriptions?: SubscriptionStore;
+}
+
+const defaultSubscriptionStore: SubscriptionStore = {
+  subscribeUser: (telegramId) => subscribeUser(telegramId),
+  unsubscribeUser: (telegramId) => unsubscribeUser(telegramId),
+  toggleSubscriber: (telegramId) => toggleSubscriber(telegramId),
+};
+
+/**
  * Создаёт и настраивает экземпляр grammY-бота с системой доступа,
- * базовыми командами и глобальным обработчиком ошибок.
+ * постоянной клавиатурой, базовыми командами и глобальным обработчиком ошибок.
  */
 export function createBot(
   config: AppConfig = getConfig(),
   accessDeps?: AccessDependencies,
+  botDeps?: BotDependencies,
 ): Bot {
   const bot = new Bot(config.botToken);
+  const subscriptions = botDeps?.subscriptions ?? defaultSubscriptionStore;
 
   // Глобальный перехватчик ошибок: бот не падает, пишет ошибку в лог
   // и отвечает пользователю нейтральным сообщением
@@ -46,7 +78,7 @@ export function createBot(
     }
   });
 
-  // Подключаем систему контроля доступа и админские команды
+  // Подключаем систему контроля доступа и админские команды (/users, /pending, /block, /unblock, /refresh)
   registerAccessControl(bot, {
     getConfig: () => config,
     ...accessDeps,
@@ -54,27 +86,37 @@ export function createBot(
 
   // Команда /start для одобренных пользователей и администраторов
   bot.command('start', async (ctx: Context) => {
+    await ctx.reply(buildStartText(), {
+      reply_markup: createMainKeyboard(),
+    });
+  });
+
+  // Команда /help со справкой (для администраторов дополнительно показываем админ-команды)
+  bot.command('help', async (ctx: Context) => {
     const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
-    const lines = [
-      'Добро пожаловать в бот-справочник аптеки!',
-      '',
-      'Доступные команды:',
-      '/start — приветствие и справка',
-      '/ping — проверка работоспособности бота',
-    ];
+    await ctx.reply(buildHelpText(isAdmin), {
+      reply_markup: createMainKeyboard(),
+    });
+  });
 
-    if (isAdmin) {
-      lines.push(
-        '',
-        'Команды администратора:',
-        '/users — список одобренных пользователей',
-        '/pending — список ожидающих заявок',
-        '/block ID — заблокировать пользователя по Telegram ID',
-        '/unblock ID — разблокировать и одобрить пользователя по Telegram ID',
-      );
+  // Команда /subscribe — включение утренней рассылки
+  bot.command('subscribe', async (ctx: Context) => {
+    if (!ctx.from) {
+      return;
     }
+    await subscriptions.subscribeUser(ctx.from.id);
+    await ctx.reply(
+      'Вы подписались на утреннюю рассылку препаратов с истекающим сроком годности.',
+    );
+  });
 
-    await ctx.reply(lines.join('\n'));
+  // Команда /unsubscribe — отключение утренней рассылки
+  bot.command('unsubscribe', async (ctx: Context) => {
+    if (!ctx.from) {
+      return;
+    }
+    await subscriptions.unsubscribeUser(ctx.from.id);
+    await ctx.reply('Вы отписались от утренней рассылки.');
   });
 
   // Команда /ping для проверки состояния бота
@@ -82,10 +124,37 @@ export function createBot(
     await ctx.reply('бот работает');
   });
 
+  // Обработка кнопок постоянной клавиатуры (доступна только одобренным и админам)
+  bot.hears(KEYBOARD_BUTTONS.search, async (ctx: Context) => {
+    await ctx.reply('Напишите название препарата, который хотите найти.');
+  });
+
+  bot.hears(KEYBOARD_BUTTONS.expiring, async (ctx: Context) => {
+    await ctx.reply('Раздел в разработке');
+  });
+
+  bot.hears(KEYBOARD_BUTTONS.subscribe, async (ctx: Context) => {
+    if (!ctx.from) {
+      return;
+    }
+    const isNowSubscribed = await subscriptions.toggleSubscriber(ctx.from.id);
+    const statusText = isNowSubscribed
+      ? 'Подписка включена: вы будете получать утреннюю рассылку по препаратам с истекающим сроком годности.'
+      : 'Подписка отключена: вы больше не будете получать утреннюю рассылку.';
+    await ctx.reply(statusText);
+  });
+
+  bot.hears(KEYBOARD_BUTTONS.help, async (ctx: Context) => {
+    const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
+    await ctx.reply(buildHelpText(isAdmin), {
+      reply_markup: createMainKeyboard(),
+    });
+  });
+
   // Заглушка для прочих сообщений от одобренных пользователей (поиск добавляется на следующем этапе)
   bot.on('message', async (ctx: Context) => {
     await ctx.reply(
-      'Модуль поиска по базе аптеки пока не подключён. Используйте /start для справки или /ping для проверки.',
+      'Модуль поиска по базе аптеки пока не подключён. Используйте /help для справки или /ping для проверки.',
     );
   });
 

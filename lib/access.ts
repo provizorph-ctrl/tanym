@@ -1,4 +1,10 @@
 import { InlineKeyboard, type Bot, type Context } from 'grammy';
+import {
+  formatSyncReport,
+  syncBotProfile,
+  type BotSetupApi,
+  type ProfileSyncReport,
+} from './botSetup';
 import { getConfig, type AppConfig } from './config';
 import {
   createPendingUser,
@@ -52,6 +58,10 @@ export interface AccessDependencies {
   getConfig?: () => AppConfig;
   store?: AccessStore;
   now?: () => Date;
+  syncProfile?: (
+    config: AppConfig,
+    api: BotSetupApi,
+  ) => Promise<ProfileSyncReport>;
 }
 
 const defaultStore: AccessStore = {
@@ -570,5 +580,22 @@ export function registerAccessControl(
     await ctx.reply(
       `Пользователь ${targetId} разблокирован и получил доступ (approved).`,
     );
+  });
+
+  bot.command('refresh', async (ctx) => {
+    if (!(await ensureAdmin(ctx))) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const api = bot.api as unknown as BotSetupApi;
+    const report = deps.syncProfile
+      ? await deps.syncProfile(config, api)
+      : await syncBotProfile({
+          force: true,
+          deps: { api, config },
+        });
+
+    await ctx.reply(formatSyncReport(report));
   });
 }

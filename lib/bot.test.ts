@@ -19,6 +19,23 @@ import { createBot } from '../api/bot';
 import cronHandler from '../api/cron/digest';
 import botHandler from '../api/bot';
 import requestListener from '../scripts/dev-server';
+import { getBotLogoSvg, renderBotLogoPng } from './botLogo';
+import {
+  ADMIN_COMMANDS,
+  BOT_PROFILE,
+  buildHelpText,
+  createMainKeyboard,
+  KEYBOARD_BUTTONS,
+  USER_COMMANDS,
+} from './botProfile';
+import {
+  computeProfileHash,
+  formatSyncReport,
+  normalizePublicBaseUrl,
+  setupWebhook,
+  syncBotProfile,
+  type BotSetupApi,
+} from './botSetup';
 
 function makeTestConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const adminIds = overrides.adminIds ?? [1001, 1002];
@@ -548,3 +565,277 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
     resetConfigCache();
   }
 });
+
+test('botLogo generates geometric 640x640 SVG and valid PNG', async () => {
+  const svg = getBotLogoSvg();
+  assert.ok(svg.includes('width="640"'));
+  assert.ok(svg.includes('height="640"'));
+  assert.equal(svg.includes('<text'), false);
+
+  const png = await renderBotLogoPng();
+  assert.equal(png.subarray(0, 4).toString('hex'), '89504e47');
+  assert.ok(png.length > 1000);
+});
+
+test('botProfile respects Telegram length limits and keyboard structure', () => {
+  assert.ok(BOT_PROFILE.description.length > 0);
+  assert.ok(BOT_PROFILE.description.length <= 512);
+  assert.ok(BOT_PROFILE.shortDescription.length > 0);
+  assert.ok(BOT_PROFILE.shortDescription.length <= 120);
+  assert.ok(!BOT_PROFILE.botName || BOT_PROFILE.botName.length <= 64);
+
+  assert.deepEqual(
+    USER_COMMANDS.map((c) => c.command),
+    ['start', 'help', 'subscribe', 'unsubscribe'],
+  );
+  assert.deepEqual(
+    ADMIN_COMMANDS.map((c) => c.command),
+    [
+      'start',
+      'help',
+      'subscribe',
+      'unsubscribe',
+      'pending',
+      'users',
+      'block',
+      'unblock',
+      'refresh',
+    ],
+  );
+
+  const kb = createMainKeyboard();
+  assert.equal(kb.resize_keyboard, true);
+  assert.equal(kb.is_persistent, true);
+  const labels = kb.keyboard.flat().map((btn) => (typeof btn === 'string' ? btn : btn.text));
+  assert.deepEqual(labels, [
+    KEYBOARD_BUTTONS.search,
+    KEYBOARD_BUTTONS.expiring,
+    KEYBOARD_BUTTONS.subscribe,
+    KEYBOARD_BUTTONS.help,
+  ]);
+
+  assert.equal(buildHelpText(false).includes('/refresh'), false);
+  assert.equal(buildHelpText(true).includes('/refresh'), true);
+});
+
+test('botSetup handles webhook, profile_hash caching, DB errors, and independent steps', async () => {
+  assert.equal(normalizePublicBaseUrl('tanym.vercel.app'), 'https://tanym.vercel.app');
+  assert.equal(normalizePublicBaseUrl('https://tanym.vercel.app/'), 'https://tanym.vercel.app');
+  assert.equal(normalizePublicBaseUrl(''), null);
+
+  const config = makeTestConfig({ adminIds: [1001, 1002] });
+  const calls: Array<{ method: string; args: unknown[] }> = [];
+  let savedHash: string | null = null;
+  let failDescription = false;
+
+  const mockApi: BotSetupApi = {
+    async setWebhook(url, other) {
+      calls.push({ method: 'setWebhook', args: [url, other] });
+      return true;
+    },
+    async setMyDescription(desc) {
+      calls.push({ method: 'setMyDescription', args: [desc] });
+      if (failDescription) {
+        throw new Error('temporary error');
+      }
+      return true;
+    },
+    async setMyShortDescription(shortDesc) {
+      calls.push({ method: 'setMyShortDescription', args: [shortDesc] });
+      return true;
+    },
+    async setMyCommands(cmds, other) {
+      calls.push({ method: 'setMyCommands', args: [cmds, other] });
+      return true;
+    },
+    async setChatMenuButton(other) {
+      calls.push({ method: 'setChatMenuButton', args: [other] });
+      return true;
+    },
+    async setMyProfilePhoto(photo) {
+      calls.push({ method: 'setMyProfilePhoto', args: [photo] });
+      return true;
+    },
+    async setMyName(name) {
+      calls.push({ method: 'setMyName', args: [name] });
+      return true;
+    },
+  };
+
+  const webhookRes = await setupWebhook(mockApi, config, 'tanym.vercel.app');
+  assert.equal(webhookRes.ok, true);
+  assert.equal(webhookRes.detail, 'https://tanym.vercel.app/api/bot');
+  assert.equal(calls[0].method, 'setWebhook');
+
+  // Первый запуск — хэша нет, выполняются все шаги и сохраняется profile_hash
+  calls.length = 0;
+  const firstRun = await syncBotProfile({
+    force: false,
+    deps: {
+      api: mockApi,
+      config,
+      getMeta: async () => savedHash,
+      setMeta: async (_k, v) => {
+        savedHash = v;
+      },
+      renderLogoPng: async () => Buffer.from('fake-png'),
+    },
+  });
+  assert.equal(firstRun.skipped, false);
+  assert.equal(firstRun.hashUpdated, true);
+  assert.equal(savedHash, computeProfileHash());
+  assert.ok(calls.some((c) => c.method === 'setMyProfilePhoto'));
+  assert.ok(calls.some((c) => c.method === 'setMyName'));
+
+  // Второй запуск при том же хэше — шаги b–g пропускаются
+  calls.length = 0;
+  const secondRun = await syncBotProfile({
+    force: false,
+    deps: {
+      api: mockApi,
+      config,
+      getMeta: async () => savedHash,
+      setMeta: async (_k, v) => {
+        savedHash = v;
+      },
+      renderLogoPng: async () => Buffer.from('fake-png'),
+    },
+  });
+  assert.equal(secondRun.skipped, true);
+  assert.equal(calls.length, 0);
+
+  // Ошибка чтения Supabase -> выполняются все шаги без падения;
+  // Ошибка в setMyDescription -> остальные шаги всё равно выполняются, хэш не перезаписывается
+  failDescription = true;
+  calls.length = 0;
+  const failedStepRun = await syncBotProfile({
+    force: false,
+    deps: {
+      api: mockApi,
+      config,
+      getMeta: async () => {
+        throw new Error('DB offline');
+      },
+      setMeta: async () => {
+        throw new Error('DB offline');
+      },
+      renderLogoPng: async () => Buffer.from('fake-png'),
+    },
+  });
+  assert.equal(failedStepRun.skipped, false);
+  assert.equal(failedStepRun.hashUpdated, false);
+  assert.ok(calls.some((c) => c.method === 'setMyShortDescription'));
+  assert.ok(calls.some((c) => c.method === 'setMyProfilePhoto'));
+  const reportText = formatSyncReport(failedStepRun);
+  assert.match(reportText, /setMyDescription: ошибка/);
+});
+
+test('approved keyboard, subscription toggle, and /refresh admin command work end-to-end', async () => {
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+
+  const subscribers = new Set<number>();
+  let refreshCalls = 0;
+
+  const bot = createBot(
+    config,
+    {
+      store,
+      syncProfile: async () => {
+        refreshCalls += 1;
+        return {
+          skipped: false,
+          hash: 'abc',
+          hashUpdated: true,
+          results: [{ step: 'setMyDescription', ok: true }],
+        };
+      },
+    },
+    {
+      subscriptions: {
+        async subscribeUser(id) {
+          subscribers.add(id);
+        },
+        async unsubscribeUser(id) {
+          subscribers.delete(id);
+        },
+        async toggleSubscriber(id) {
+          if (subscribers.has(id)) {
+            subscribers.delete(id);
+            return false;
+          }
+          subscribers.add(id);
+          return true;
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // Pending-пользователь НЕ получает клавиатуру
+  await bot.handleUpdate(makeMessageUpdate(100, 6001, '/start', 'Гость', 'guest'));
+  const pendingReply = calls.find((c) => c.payload.chat_id === 6001);
+  assert.equal(pendingReply?.payload.reply_markup, undefined);
+
+  // Одобренный пользователь получает постоянную клавиатуру на /start и /help
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(101, 5001, '/start'));
+  const startReply = calls.at(-1)?.payload;
+  assert.match(String(startReply?.text), /просто напишите название препарата/);
+  assert.equal((startReply?.reply_markup as { is_persistent?: boolean })?.is_persistent, true);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(102, 5001, KEYBOARD_BUTTONS.expiring));
+  assert.equal(calls.at(-1)?.payload.text, 'Раздел в разработке');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(103, 5001, KEYBOARD_BUTTONS.search));
+  assert.match(String(calls.at(-1)?.payload.text), /Напишите название препарата/);
+
+  // Переключение подписки кнопкой
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(104, 5001, KEYBOARD_BUTTONS.subscribe));
+  assert.equal(subscribers.has(5001), true);
+  assert.match(String(calls.at(-1)?.payload.text), /Подписка включена/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(105, 5001, KEYBOARD_BUTTONS.subscribe));
+  assert.equal(subscribers.has(5001), false);
+  assert.match(String(calls.at(-1)?.payload.text), /Подписка отключена/);
+
+  // Не-админ не может вызвать /refresh
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(106, 5001, '/refresh'));
+  assert.equal(refreshCalls, 0);
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
+
+  // Админ вызывает /refresh -> выполняется syncProfile и возвращается отчёт
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(107, 1001, '/refresh'));
+  assert.equal(refreshCalls, 1);
+  assert.match(String(calls.at(-1)?.payload.text), /setMyDescription: ok/);
+});
+

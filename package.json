@@ -10,12 +10,14 @@
   "scripts": {
     "dev": "tsx scripts/dev-server.ts",
     "build": "tsc --noEmit",
+    "postbuild": "tsx scripts/setup-bot.ts",
     "lint": "tsc --noEmit",
     "test": "tsx --test lib/*.test.ts api/*.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
-    "grammy": "^1.48.0"
+    "grammy": "^1.48.0",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

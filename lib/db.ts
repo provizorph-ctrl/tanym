@@ -242,3 +242,117 @@ export async function listUsersByStatus(
 
   return (data ?? []) as BotUser[];
 }
+
+/**
+ * Читает строковое значение из таблицы meta по ключу.
+ */
+export async function getMetaValue(
+  key: string,
+  db: SupabaseClient = getDb(),
+): Promise<string | null> {
+  const { data, error } = await db
+    .from('meta')
+    .select('value')
+    .eq('key', key)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Ошибка чтения meta (${key}): ${error.message}`);
+  }
+
+  return (data as MetaEntry | null)?.value ?? null;
+}
+
+/**
+ * Сохраняет или обновляет значение в таблице meta по ключу.
+ */
+export async function setMetaValue(
+  key: string,
+  value: string,
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const { error } = await db
+    .from('meta')
+    .upsert({ key, value }, { onConflict: 'key' });
+
+  if (error) {
+    throw new Error(`Ошибка записи meta (${key}): ${error.message}`);
+  }
+}
+
+/**
+ * Проверяет, подписан ли пользователь на утреннюю рассылку.
+ */
+export async function isSubscriber(
+  telegramId: number,
+  db: SupabaseClient = getDb(),
+): Promise<boolean> {
+  const { data, error } = await db
+    .from('subscribers')
+    .select('telegram_id')
+    .eq('telegram_id', telegramId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Ошибка проверки подписки subscribers: ${error.message}`);
+  }
+
+  return Boolean(data);
+}
+
+/**
+ * Добавляет пользователя в таблицу subscribers (утренняя рассылка).
+ */
+export async function subscribeUser(
+  telegramId: number,
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const { error } = await db
+    .from('subscribers')
+    .upsert({ telegram_id: telegramId }, { onConflict: 'telegram_id' });
+
+  if (error) {
+    throw new Error(`Ошибка добавления подписки subscribers: ${error.message}`);
+  }
+}
+
+/**
+ * Удаляет пользователя из таблицы subscribers.
+ */
+export async function unsubscribeUser(
+  telegramId: number,
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const { error } = await db
+    .from('subscribers')
+    .delete()
+    .eq('telegram_id', telegramId);
+
+  if (error) {
+    throw new Error(`Ошибка удаления подписки subscribers: ${error.message}`);
+  }
+}
+
+/**
+ * Переключает состояние подписки пользователя и возвращает новый статус (true = подписан).
+ */
+export async function toggleSubscriber(
+  telegramId: number,
+  db: SupabaseClient = getDb(),
+): Promise<boolean> {
+  const subscribed = await isSubscribedSafe(telegramId, db);
+  if (subscribed) {
+    await unsubscribeUser(telegramId, db);
+    return false;
+  }
+  await subscribeUser(telegramId, db);
+  return true;
+}
+
+async function isSubscribedSafe(
+  telegramId: number,
+  db: SupabaseClient,
+): Promise<boolean> {
+  return isSubscriber(telegramId, db);
+}
+
