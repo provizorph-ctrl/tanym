@@ -11,6 +11,11 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
  * Читает тело запроса с ограничением по размеру и парсит JSON при наличии.
  */
 async function readRequestBody(req: IncomingMessage): Promise<unknown> {
+  const preParsed = (req as unknown as { body?: unknown }).body;
+  if (preParsed !== undefined) {
+    return preParsed;
+  }
+
   if (req.method === 'GET' || req.method === 'HEAD') {
     return undefined;
   }
@@ -45,35 +50,47 @@ async function readRequestBody(req: IncomingMessage): Promise<unknown> {
 function toVercelResponse(res: ServerResponse): VercelResponse {
   const vercelRes = res as VercelResponse;
 
-  vercelRes.status = (statusCode: number) => {
-    res.statusCode = statusCode;
-    return vercelRes;
-  };
+  if (typeof vercelRes.status !== 'function') {
+    vercelRes.status = (statusCode: number) => {
+      res.statusCode = statusCode;
+      return vercelRes;
+    };
+  }
 
-  vercelRes.json = (body: unknown) => {
-    if (!res.headersSent) {
-      res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    }
-    res.end(JSON.stringify(body));
-    return vercelRes;
-  };
-
-  vercelRes.send = (body: unknown) => {
-    if (typeof body === 'object' && body !== null && !Buffer.isBuffer(body)) {
+  if (typeof vercelRes.json !== 'function') {
+    vercelRes.json = (body: unknown) => {
       if (!res.headersSent) {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
       }
       res.end(JSON.stringify(body));
       return vercelRes;
-    }
-    res.end(body);
-    return vercelRes;
-  };
+    };
+  }
+
+  if (typeof vercelRes.send !== 'function') {
+    vercelRes.send = (body: unknown) => {
+      if (typeof body === 'object' && body !== null && !Buffer.isBuffer(body)) {
+        if (!res.headersSent) {
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        }
+        res.end(JSON.stringify(body));
+        return vercelRes;
+      }
+      res.end(body);
+      return vercelRes;
+    };
+  }
 
   return vercelRes;
 }
 
-const server = http.createServer(async (req, res) => {
+/**
+ * Единый HTTP-обработчик для Vercel (@vercel/backends) и локального сервера разработки.
+ */
+export async function requestListener(
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
   const pathname = url.pathname;
 
@@ -99,12 +116,12 @@ const server = http.createServer(async (req, res) => {
     }) as unknown as VercelRequest;
     const vercelRes = toVercelResponse(res);
 
-    if (pathname === '/api/bot') {
+    if (pathname === '/api/bot' || pathname === '/api/bot/') {
       await botHandler(vercelReq, vercelRes);
       return;
     }
 
-    if (pathname === '/api/cron/digest') {
+    if (pathname === '/api/cron/digest' || pathname === '/api/cron/digest/') {
       await digestHandler(vercelReq, vercelRes);
       return;
     }
@@ -113,15 +130,22 @@ const server = http.createServer(async (req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.end(JSON.stringify({ error: 'Not Found' }));
   } catch (error) {
-    console.error('Ошибка локального сервера разработки:', error);
+    console.error('Ошибка обработки HTTP-запроса:', error);
     if (!res.writableEnded) {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       res.end(JSON.stringify({ error: 'Internal Server Error' }));
     }
   }
-});
+}
 
-server.listen(PORT, HOST, () => {
-  console.log(`Локальный сервер бота запущен на http://${HOST}:${PORT}`);
-});
+// На Vercel экспортируем requestListener без вызова .listen(),
+// а при локальном запуске (npm run dev) слушаем порт 3000.
+if (!process.env.VERCEL && !process.env.NODE_TEST_CONTEXT) {
+  const server = http.createServer(requestListener);
+  server.listen(PORT, HOST, () => {
+    console.log(`Локальный сервер бота запущен на http://${HOST}:${PORT}`);
+  });
+}
+
+export default requestListener;

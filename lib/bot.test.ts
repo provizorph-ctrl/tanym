@@ -18,6 +18,7 @@ import type { BotUser, BotUserStatus } from './db';
 import { createBot } from '../api/bot';
 import cronHandler from '../api/cron/digest';
 import botHandler from '../api/bot';
+import requestListener from '../scripts/dev-server';
 
 function makeTestConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const adminIds = overrides.adminIds ?? [1001, 1002];
@@ -497,6 +498,50 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
       );
       await botHandler(rawReq as unknown as VercelRequest, res);
       assert.equal(state.statusCode, 400);
+    }
+
+    // Unified requestListener entrypoint routing (used by Vercel @vercel/backends and local dev)
+    {
+      const { res, state } = createMockRes();
+      await requestListener(
+        { url: '/', method: 'GET', headers: { host: 'localhost' } } as never,
+        res,
+      );
+      assert.equal(state.statusCode, 200);
+      assert.equal((state.body as { ok: boolean }).ok, true);
+    }
+    {
+      const { res, state } = createMockRes();
+      await requestListener(
+        {
+          url: '/api/cron/digest',
+          method: 'GET',
+          headers: { host: 'localhost', authorization: 'Bearer cron-secret-xyz' },
+        } as never,
+        res,
+      );
+      assert.equal(state.statusCode, 200);
+    }
+    {
+      const { res, state } = createMockRes();
+      await requestListener(
+        {
+          url: '/api/bot',
+          method: 'POST',
+          headers: { host: 'localhost', 'x-telegram-bot-api-secret-token': 'wrong' },
+          body: { update_id: 1 },
+        } as never,
+        res,
+      );
+      assert.equal(state.statusCode, 401);
+    }
+    {
+      const { res, state } = createMockRes();
+      await requestListener(
+        { url: '/unknown', method: 'GET', headers: { host: 'localhost' } } as never,
+        res,
+      );
+      assert.equal(state.statusCode, 404);
     }
   } finally {
     process.env = prevEnv;

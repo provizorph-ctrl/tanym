@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "scripts/dev-server.ts",
   "engines": {
     "node": "26.x"
   },
