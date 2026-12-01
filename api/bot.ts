@@ -11,6 +11,7 @@ import {
 } from '../lib/botProfile';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
 import {
+  formatSafeDbErrorForAdmin,
   replaceStock,
   subscribeUser,
   toggleSubscriber,
@@ -313,8 +314,14 @@ export function createBot(
       }
 
       console.error('Ошибка записи остатков в Supabase (replace_stock):', error);
+      const safeDetail = formatSafeDbErrorForAdmin(error, [
+        config.botToken,
+        config.supabaseServiceRoleKey,
+        config.telegramWebhookSecret,
+        config.cronSecret,
+      ]);
       await ctx.reply(
-        'Произошла ошибка при сохранении остатков в базу данных. Старые данные остаются без изменений.',
+        `Произошла ошибка при сохранении остатков в базу данных. Старые данные остаются без изменений.\n\n${safeDetail}`,
       );
     }
   });

@@ -8,6 +8,7 @@ import {
 import { getConfig, type AppConfig } from './config';
 import {
   createPendingUser,
+  formatSafeDbErrorForAdmin,
   getBotUser,
   listUsersByStatus,
   setUserDecision,
@@ -616,7 +617,14 @@ export function registerAccessControl(
         return;
       }
       console.error('Ошибка отката остатков (/undo):', error);
-      await ctx.reply('Не удалось выполнить откат остатков. Попробуйте позже.');
+      const config = resolveConfig();
+      const safeDetail = formatSafeDbErrorForAdmin(error, [
+        config.botToken,
+        config.supabaseServiceRoleKey,
+        config.telegramWebhookSecret,
+        config.cronSecret,
+      ]);
+      await ctx.reply(`Не удалось выполнить откат остатков.\n\n${safeDetail}`);
     }
   });
 

@@ -376,6 +376,95 @@ async function isSubscribedSafe(
   return isSubscriber(telegramId, db);
 }
 
+interface PostgrestLikeError {
+  message: string;
+  code?: string | null;
+  details?: string | null;
+  hint?: string | null;
+}
+
+/**
+ * Форматирует ошибку Supabase/PostgREST с кодом, деталями и подсказкой для диагностики.
+ */
+function formatDbError(prefix: string, error: PostgrestLikeError): Error {
+  const parts = [error.message];
+  if (error.code) {
+    parts.push(`code=${error.code}`);
+  }
+  if (error.details) {
+    parts.push(`details=${error.details}`);
+  }
+  if (error.hint) {
+    parts.push(`hint=${error.hint}`);
+  }
+  return new Error(`${prefix}: ${parts.join(' | ')}`);
+}
+
+/**
+ * Преобразует ошибку базы данных в понятное администратору сообщение с подсказкой
+ * по исправлению, предварительно очистив возможные секреты и URL-токены.
+ */
+export function formatSafeDbErrorForAdmin(
+  error: unknown,
+  secretsToMask: string[] = [],
+): string {
+  let raw = error instanceof Error ? error.message : String(error);
+
+  for (const secret of secretsToMask) {
+    if (secret && secret.length >= 6) {
+      raw = raw.split(secret).join('[HIDDEN]');
+    }
+  }
+  raw = raw
+    .replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot[HIDDEN]')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const shortReason = raw.length > 350 ? `${raw.slice(0, 347)}...` : raw;
+
+  if (
+    /PGRST202|Could not find the function .*?(replace_stock|undo_stock)|function .*?(replace_stock|undo_stock).*? does not exist/i.test(
+      raw,
+    )
+  ) {
+    return (
+      'Ошибка базы данных: в Supabase не найдена SQL-функция обновления остатков (или не обновился кэш схемы).\n' +
+      'Выполните актуальный файл supabase/schema.sql в SQL Editor вашего проекта Supabase и повторите попытку.\n' +
+      `Причина: ${shortReason}`
+    );
+  }
+
+  if (
+    /42P01|42703|Could not find the table|relation .*? does not exist|column .*? does not exist/i.test(
+      raw,
+    )
+  ) {
+    return (
+      'Ошибка базы данных: структура таблиц в Supabase не соответствует текущей версии бота.\n' +
+      'Выполните актуальный файл supabase/schema.sql в SQL Editor Supabase и повторите попытку.\n' +
+      `Причина: ${shortReason}`
+    );
+  }
+
+  if (/57014|statement timeout|canceling statement/i.test(raw)) {
+    return (
+      'Ошибка базы данных: превышено время ожидания записи в Supabase (statement timeout).\n' +
+      'Выполните обновлённый supabase/schema.sql (где установлен таймаут 60s) и повторите загрузку.\n' +
+      `Причина: ${shortReason}`
+    );
+  }
+
+  if (/42501|permission denied/i.test(raw)) {
+    return (
+      'Ошибка базы данных: недостаточно прав для выполнения операции.\n' +
+      'Проверьте, что в переменной SUPABASE_SERVICE_ROLE_KEY указан ключ service_role (не anon), и выполнен supabase/schema.sql.\n' +
+      `Причина: ${shortReason}`
+    );
+  }
+
+  return `Причина: ${shortReason}`;
+}
+
 /**
  * Вызывает SQL-функцию replace_stock для транзакционной замены таблицы stock
  * с созданием резервной копии в stock_backup и записью метаданных в meta.
@@ -395,7 +484,7 @@ export async function replaceStock(
   });
 
   if (error) {
-    throw new Error(`Ошибка replace_stock: ${error.message}`);
+    throw formatDbError('Ошибка replace_stock', error);
   }
 
   return data as ReplaceStockResult;
@@ -413,7 +502,7 @@ export async function undoStock(
   });
 
   if (error) {
-    throw new Error(`Ошибка undo_stock: ${error.message}`);
+    throw formatDbError('Ошибка undo_stock', error);
   }
 
   return data as UndoStockResult;

@@ -77,6 +77,7 @@ returns jsonb
 language plpgsql
 security definer
 set search_path = public
+set statement_timeout = '60s'
 as $$
 declare
   v_old_count bigint;
@@ -109,13 +110,13 @@ begin
   select value into v_prev_sync_iso from public.meta where key = 'last_sync_iso';
 
   -- Копируем текущий stock в stock_backup (с заменой прежней копии)
-  delete from public.stock_backup;
+  delete from public.stock_backup where true;
   insert into public.stock_backup (code, nomenclature, series, expiry_date, quantity, amount)
   select code, nomenclature, series, expiry_date, quantity, amount
   from public.stock;
 
   -- Заменяем stock новыми строками
-  delete from public.stock;
+  delete from public.stock where true;
   insert into public.stock (code, nomenclature, series, expiry_date, quantity, amount)
   select
     nullif(r->>'code', ''),
@@ -155,6 +156,7 @@ returns jsonb
 language plpgsql
 security definer
 set search_path = public
+set statement_timeout = '60s'
 as $$
 declare
   v_backup_count bigint;
@@ -179,12 +181,12 @@ begin
   select code, nomenclature, series, expiry_date, quantity, amount
   from public.stock;
 
-  delete from public.stock;
+  delete from public.stock where true;
   insert into public.stock (code, nomenclature, series, expiry_date, quantity, amount)
   select code, nomenclature, series, expiry_date, quantity, amount
   from public.stock_backup;
 
-  delete from public.stock_backup;
+  delete from public.stock_backup where true;
   insert into public.stock_backup (code, nomenclature, series, expiry_date, quantity, amount)
   select code, nomenclature, series, expiry_date, quantity, amount
   from _tmp_stock_swap;
@@ -218,3 +220,6 @@ grant execute on function public.replace_stock(jsonb, bigint, boolean) to servic
 
 revoke all on function public.undo_stock(bigint) from public, anon, authenticated;
 grant execute on function public.undo_stock(bigint) to service_role;
+
+-- Обновляем кэш схемы PostgREST, чтобы новые таблицы, колонки и RPC сразу стали доступны API
+notify pgrst, 'reload schema';

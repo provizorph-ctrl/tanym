@@ -98,7 +98,7 @@ export function collapseWhitespace(value: unknown): string {
   if (value === null || value === undefined) {
     return '';
   }
-  return String(value).replace(/\s+/g, ' ').trim();
+  return String(value).replace(/\u0000/g, '').replace(/\s+/g, ' ').trim();
 }
 
 /**

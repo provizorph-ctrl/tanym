@@ -1171,3 +1171,31 @@ test('document upload RBAC, force caption, /undo command, and cron stale reminde
   assert.equal(sentReminders.length, 0);
 });
 
+test('stockImport strips NUL bytes and formatSafeDbErrorForAdmin masks secrets and explains SQL errors', async () => {
+  const { formatSafeDbErrorForAdmin } = await import('./db');
+
+  const csvWithNul = Buffer.from(
+    'Код,Номенклатура,Остаток\n01\u0000,"Аспирин\u0000 500",10\n',
+    'utf8',
+  );
+  const parsed = parseStockFile(csvWithNul, 'nul.csv');
+  assert.equal(parsed.rows[0].code, '01');
+  assert.equal(parsed.rows[0].nomenclature, 'Аспирин 500');
+
+  const missingFnMsg = formatSafeDbErrorForAdmin(
+    new Error(
+      'Ошибка replace_stock: Could not find the function public.replace_stock(force, rows, uploaded_by) in the schema cache | code=PGRST202',
+    ),
+  );
+  assert.match(missingFnMsg, /supabase\/schema\.sql/);
+  assert.match(missingFnMsg, /PGRST202/);
+
+  const maskedMsg = formatSafeDbErrorForAdmin(
+    new Error('Ошибка с ключом super_secret_key_123 и bot99999:AbCdEf123456'),
+    ['super_secret_key_123'],
+  );
+  assert.equal(maskedMsg.includes('super_secret_key_123'), false);
+  assert.equal(maskedMsg.includes('AbCdEf123456'), false);
+  assert.match(maskedMsg, /\[HIDDEN\]/);
+});
+
