@@ -52,6 +52,7 @@ function makeTestConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     adminIds,
     adminIdSet: new Set(adminIds),
     cronSecret: 'super-secret-cron',
+    showPrices: false,
     ...overrides,
   };
 }
@@ -288,9 +289,11 @@ test('parseConfig validates missing env vars and ADMIN_IDS', () => {
     SUPABASE_SERVICE_ROLE_KEY: 'k',
     ADMIN_IDS: ' 1001 , 1002, 1001 ',
     CRON_SECRET: 'c',
+    SHOW_PRICES: 'true',
   });
   assert.equal(cfg.supabaseUrl, 'https://example.supabase.co');
   assert.deepEqual(cfg.adminIds, [1001, 1002]);
+  assert.equal(cfg.showPrices, true);
 });
 
 test('pure helpers: timingSafeEqualStrings, shouldNotifyAdmins, parsers, escapeHtml', () => {
@@ -1197,5 +1200,281 @@ test('stockImport strips NUL bytes and formatSafeDbErrorForAdmin masks secrets a
   assert.equal(maskedMsg.includes('super_secret_key_123'), false);
   assert.equal(maskedMsg.includes('AbCdEf123456'), false);
   assert.match(maskedMsg, /\[HIDDEN\]/);
+});
+
+test('stockSearch formats series prices, Almaty expiry badges, duplicate names, pagination, and 25-series cap', async () => {
+  const {
+    daysUntilExpiry,
+    formatItemCardView,
+    formatSearchResultsView,
+    formatSeriesDisplay,
+    getAlmatyTodayIso,
+  } = await import('./stockSearch');
+
+  // 1. Отрезание ценового хвоста по умолчанию и показ при SHOW_PRICES=true
+  assert.equal(
+    formatSeriesDisplay('В4004, 01.05.27, ИНДИЯ , 19 800,00', false),
+    'В4004, 01.05.27, ИНДИЯ',
+  );
+  assert.equal(
+    formatSeriesDisplay('S-10, ц 1 250,50', false),
+    'S-10',
+  );
+  assert.equal(
+    formatSeriesDisplay('В4004, 01.05.27, ИНДИЯ , 19 800,00', true),
+    'В4004, 01.05.27, ИНДИЯ , 19 800,00',
+  );
+
+  // 2. Расчёт даты по Asia/Almaty (UTC+5): 20:00 UTC уже следующий день в Алматы
+  const almatyDate = getAlmatyTodayIso(new Date('2026-12-01T20:00:00Z'));
+  assert.equal(almatyDate, '2026-12-02');
+  assert.equal(daysUntilExpiry('2026-12-01', almatyDate), -1);
+  assert.equal(daysUntilExpiry('2026-12-10', almatyDate), 8);
+
+  // 3. Список результатов: 45 символов, 4 цифры кода при совпадении названий, пагинация
+  const listView = formatSearchResultsView({
+    query: 'аспирин',
+    page: 1,
+    totalCount: 21,
+    pageSize: 8,
+    items: [
+      {
+        item_key: '00000011111',
+        code: '00000011111',
+        nomenclature: 'Очень длинное наименование препарата которое точно превышает сорок пять символов в кнопке',
+        total_quantity: 12,
+        nearest_expiry: '2027-01-01',
+      },
+      {
+        item_key: '00000022222',
+        code: '00000022222',
+        nomenclature: 'Аспирин 500 мг',
+        total_quantity: 50,
+        nearest_expiry: '2027-01-01',
+      },
+      {
+        item_key: '00000033333',
+        code: '00000033333',
+        nomenclature: 'Аспирин 500 мг',
+        total_quantity: 30,
+        nearest_expiry: '2027-06-01',
+      },
+    ],
+  });
+  assert.match(listView.text, /Стр\. 1\/3, найдено 21/);
+  const rows = listView.replyMarkup.inline_keyboard;
+  const firstBtn = rows[0][0] as { text: string; callback_data: string };
+  assert.ok(firstBtn.text.length <= 55);
+  assert.equal(firstBtn.callback_data, 'i:00000011111');
+  assert.equal((rows[1][0] as { text: string }).text, 'Аспирин 500 мг (2222) — 50');
+  assert.equal((rows[2][0] as { text: string }).text, 'Аспирин 500 мг (3333) — 30');
+  assert.deepEqual(
+    rows[3].map((b) => (b as { callback_data: string }).callback_data),
+    ['p:2'],
+  );
+
+  // 4. Карточка: сортировка серий, значки ❌ / ⚠️ / «срок не указан», ограничение 25 серий и кнопка возврата
+  const smallCard = formatItemCardView({
+    nomenclature: 'Катетер F4',
+    code: '00000048855',
+    seriesRows: [
+      { code: '00000048855', nomenclature: 'Катетер F4', series: 'S-1, 1 500,00', expiry_date: null, quantity: 2 },
+      { code: '00000048855', nomenclature: 'Катетер F4', series: 'S-2, 1 500,00', expiry_date: '2026-11-30', quantity: 2 },
+      { code: '00000048855', nomenclature: 'Катетер F4', series: 'S-3, 1 500,00', expiry_date: '2027-01-15', quantity: 2 },
+    ],
+    lastSync: '01.12.2026 16:57',
+    digestDays: 90,
+    showPrices: false,
+    backToPage: 2,
+    now: new Date('2026-12-01T10:00:00Z'),
+  });
+  assert.match(smallCard.text, /Общий остаток: 6/);
+  assert.match(smallCard.text, /• S-2 — ❌ 30\.11\.2026 — ост\. 2/);
+  assert.match(smallCard.text, /• S-3 — ⚠️ 15\.01\.2027 — ост\. 2/);
+  assert.match(smallCard.text, /• S-1 — срок не указан — ост\. 2/);
+  assert.match(smallCard.text, /Данные на: 01\.12\.2026 16:57/);
+  assert.equal(smallCard.text.includes('1 500,00'), false);
+  const backBtn = smallCard.replyMarkup?.inline_keyboard[0][0] as {
+    text: string;
+    callback_data: string;
+  };
+  assert.equal(backBtn.text, '⬅️ К результатам');
+  assert.equal(backBtn.callback_data, 'p:2');
+
+  const manySeriesRows = Array.from({ length: 27 }, (_, idx) => ({
+    code: '00000048855',
+    nomenclature: 'Катетер F4',
+    series: `S-${idx + 1}, 1 500,00`,
+    expiry_date: '2028-05-01',
+    quantity: 2,
+  }));
+  const cappedCard = formatItemCardView({
+    nomenclature: 'Катетер F4',
+    code: '00000048855',
+    seriesRows: manySeriesRows,
+    lastSync: '01.12.2026 16:57',
+    digestDays: 90,
+    showPrices: false,
+    backToPage: 1,
+    now: new Date('2026-12-01T10:00:00Z'),
+  });
+  assert.match(cappedCard.text, /Общий остаток: 54/);
+  assert.match(cappedCard.text, /… и ещё 2 сер\. \(скрыто\)/);
+});
+
+test('manual search end-to-end flow: short query, empty, single-item card, multi-page navigation, and callback RBAC', async () => {
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+  await store.upsertUserStatus({
+    telegramId: 5002,
+    status: 'blocked',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+
+  const userStates = new Map<number, { telegram_id: number; last_query: string | null; last_page: number; updated_at: string }>();
+
+  const multiItems = Array.from({ length: 10 }, (_, idx) => ({
+    item_key: `000${idx + 1}`,
+    code: `000${idx + 1}`,
+    nomenclature: `Препарат №${idx + 1}`,
+    total_quantity: (idx + 1) * 5,
+    nearest_expiry: '2027-06-01',
+  }));
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      now: () => new Date('2026-12-01T10:00:00Z'),
+      search: {
+        async getUserState(telegramId) {
+          return userStates.get(telegramId) ?? null;
+        },
+        async saveUserState({ telegramId, lastQuery, lastPage }) {
+          userStates.set(telegramId, {
+            telegram_id: telegramId,
+            last_query: lastQuery,
+            last_page: lastPage ?? 1,
+            updated_at: '2026-12-01T10:00:00Z',
+          });
+        },
+        async getLastSync() {
+          return '01.12.2026 16:57';
+        },
+        async getDigestDays() {
+          return 90;
+        },
+        async searchItems({ query, limit = 8, offset = 0 }) {
+          if (query === 'пусто') {
+            return { items: [], totalCount: 0 };
+          }
+          if (query === 'один') {
+            return { items: [multiItems[0]], totalCount: 1 };
+          }
+          return {
+            items: multiItems.slice(offset, offset + limit),
+            totalCount: multiItems.length,
+          };
+        },
+        async getCardRows(itemKey) {
+          if (itemKey === 'missing') {
+            return [];
+          }
+          return [
+            {
+              code: itemKey,
+              nomenclature: `Препарат ${itemKey}`,
+              series: 'В4004, 01.05.27, ИНДИЯ , 19 800,00',
+              expiry_date: '2027-05-01',
+              quantity: 25,
+            },
+          ];
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // 1. Запрос короче 2 символов -> подсказка
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(300, 5001, 'а'));
+  assert.match(String(calls.at(-1)?.payload.text), /минимум 2 символа/i);
+
+  // 2. Неизвестная команда не считается поисковым запросом
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(301, 5001, '/unknowncmd'));
+  assert.match(String(calls.at(-1)?.payload.text), /Неизвестная команда/);
+
+  // 3. Пустой поиск
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(302, 5001, 'пусто'));
+  assert.match(String(calls.at(-1)?.payload.text), /Ничего не найдено по запросу «пусто»/);
+
+  // 4. Ровно одна позиция -> сразу карточка без списка
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(303, 5001, 'один'));
+  const singleCardText = String(calls.at(-1)?.payload.text);
+  assert.match(singleCardText, /Общий остаток: 25/);
+  assert.match(singleCardText, /В4004, 01\.05\.27, ИНДИЯ/);
+  assert.equal(singleCardText.includes('19 800,00'), false);
+  assert.equal(calls.at(-1)?.payload.reply_markup, undefined);
+
+  // 5. Много результатов -> список 1/2, затем p:2 -> 2/2, затем i:0009 -> карточка с возвратом на p:2
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(304, 5001, 'препарат'));
+  assert.match(String(calls.at(-1)?.payload.text), /Стр\. 1\/2, найдено 10/);
+  assert.equal(userStates.get(5001)?.last_query, 'препарат');
+  assert.equal(userStates.get(5001)?.last_page, 1);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(305, 5001, 'p:2'));
+  assert.match(String(calls.find((c) => c.method === 'editMessageText')?.payload.text), /Стр\. 2\/2, найдено 10/);
+  assert.equal(userStates.get(5001)?.last_page, 2);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(306, 5001, 'i:0009'));
+  const cardEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
+  assert.match(String(cardEdit?.text), /Код: 0009/);
+  const backMarkup = cardEdit?.reply_markup as {
+    inline_keyboard: Array<Array<{ callback_data: string }>>;
+  };
+  assert.equal(backMarkup.inline_keyboard[0][0].callback_data, 'p:2');
+
+  // 6. Проверка доступа к callback-кнопкам: blocked молчит, pending отклонён, approved не может access:*
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(307, 5002, 'i:0009'));
+  assert.equal(calls.length, 0);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(308, 6001, 'i:0009'));
+  assert.match(String(calls.at(-1)?.payload.text), /не одобрен/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(309, 5001, 'access:approve:6001'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
 });
 

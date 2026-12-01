@@ -67,6 +67,46 @@ export interface Subscriber {
   telegram_id: number;
 }
 
+/**
+ * Сгруппированная позиция из RPC search_items.
+ */
+export interface SearchItemSummary {
+  item_key: string;
+  code: string | null;
+  nomenclature: string;
+  total_quantity: number;
+  nearest_expiry: string | null;
+}
+
+/**
+ * Страница результатов поиска с общим числом найденных позиций.
+ */
+export interface SearchItemsPage {
+  items: SearchItemSummary[];
+  totalCount: number;
+}
+
+/**
+ * Строка серии для карточки препарата (без amount).
+ */
+export interface StockSeriesEntry {
+  code: string | null;
+  nomenclature: string;
+  series: string | null;
+  expiry_date: string | null;
+  quantity: number;
+}
+
+/**
+ * Состояние последнего поиска пользователя в таблице user_state.
+ */
+export interface UserSearchState {
+  telegram_id: number;
+  last_query: string | null;
+  last_page: number;
+  updated_at: string;
+}
+
 let cachedClient: SupabaseClient | null = null;
 
 /**
@@ -506,5 +546,179 @@ export async function undoStock(
   }
 
   return data as UndoStockResult;
+}
+
+/**
+ * Читает значение порога «скоро истекает» (digest_days) из таблицы meta, по умолчанию 90.
+ */
+export async function getDigestDays(
+  db: SupabaseClient = getDb(),
+): Promise<number> {
+  const raw = await getMetaValue('digest_days', db);
+  if (!raw) {
+    return 90;
+  }
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return 90;
+  }
+  return Math.floor(parsed);
+}
+
+/**
+ * Читает сохранённый поисковый запрос и страницу пользователя из таблицы user_state.
+ */
+export async function getUserState(
+  telegramId: number,
+  db: SupabaseClient = getDb(),
+): Promise<UserSearchState | null> {
+  const { data, error } = await db
+    .from('user_state')
+    .select('telegram_id, last_query, last_page, updated_at')
+    .eq('telegram_id', telegramId)
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка чтения user_state', error);
+  }
+
+  return data as UserSearchState | null;
+}
+
+/**
+ * Сохраняет или обновляет последний поисковый запрос и текущую страницу в user_state.
+ */
+export async function saveUserState(
+  params: {
+    telegramId: number;
+    lastQuery: string;
+    lastPage?: number;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const safePage = Math.max(1, Math.floor(params.lastPage ?? 1));
+  const { error } = await db.from('user_state').upsert(
+    {
+      telegram_id: params.telegramId,
+      last_query: params.lastQuery,
+      last_page: safePage,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'telegram_id' },
+  );
+
+  if (error) {
+    throw formatDbError('Ошибка записи user_state', error);
+  }
+}
+
+/**
+ * Вызывает SQL-функцию search_items и возвращает позиции на текущей странице + общее количество.
+ */
+export async function searchStockItems(
+  params: {
+    query: string;
+    limit?: number;
+    offset?: number;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<SearchItemsPage> {
+  const lim = params.limit ?? 8;
+  const off = params.offset ?? 0;
+
+  const { data, error } = await db.rpc('search_items', {
+    q: params.query,
+    lim,
+    off,
+  });
+
+  if (error) {
+    throw formatDbError('Ошибка search_items', error);
+  }
+
+  const rows = (data ?? []) as Array<{
+    item_key: string;
+    code: string | null;
+    nomenclature: string;
+    total_quantity: number | string;
+    nearest_expiry: string | null;
+    total_count: number | string;
+  }>;
+
+  if (rows.length === 0) {
+    return { items: [], totalCount: 0 };
+  }
+
+  const totalCount = Number(rows[0].total_count) || 0;
+  const items: SearchItemSummary[] = rows.map((row) => ({
+    item_key: row.item_key,
+    code: row.code ?? null,
+    nomenclature: row.nomenclature,
+    total_quantity: Number(row.total_quantity) || 0,
+    nearest_expiry: row.nearest_expiry ?? null,
+  }));
+
+  return { items, totalCount };
+}
+
+/**
+ * Возвращает список всех активных серий (quantity > 0) для карточки позиции по code/item_key.
+ * Поле amount намеренно не запрашивается.
+ */
+export async function getStockCardRows(
+  itemKey: string,
+  db: SupabaseClient = getDb(),
+): Promise<StockSeriesEntry[]> {
+  if (itemKey.startsWith('~')) {
+    const { data, error } = await db
+      .from('stock')
+      .select('code, nomenclature, series, expiry_date, quantity')
+      .is('code', null)
+      .gt('quantity', 0);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения карточки stock (без кода)', error);
+    }
+
+    const crypto = await import('node:crypto');
+    const normalize = (val: string) =>
+      val.toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+
+    return ((data ?? []) as Array<Record<string, unknown>>)
+      .filter((row) => {
+        const nom = String(row.nomenclature ?? '');
+        const hash = crypto
+          .createHash('md5')
+          .update(normalize(nom), 'utf8')
+          .digest('hex')
+          .slice(0, 16);
+        return `~${hash}` === itemKey;
+      })
+      .map((row) => ({
+        code: null,
+        nomenclature: String(row.nomenclature ?? ''),
+        series: row.series ? String(row.series) : null,
+        expiry_date: row.expiry_date ? String(row.expiry_date) : null,
+        quantity: Number(row.quantity) || 0,
+      }));
+  }
+
+  const { data, error } = await db
+    .from('stock')
+    .select('code, nomenclature, series, expiry_date, quantity')
+    .eq('code', itemKey)
+    .gt('quantity', 0);
+
+  if (error) {
+    throw formatDbError('Ошибка чтения карточки stock', error);
+  }
+
+  return ((data ?? []) as Array<Record<string, unknown>>).map((row) => ({
+    code: row.code ? String(row.code) : null,
+    nomenclature: String(row.nomenclature ?? ''),
+    series: row.series ? String(row.series) : null,
+    expiry_date: row.expiry_date ? String(row.expiry_date) : null,
+    quantity: Number(row.quantity) || 0,
+  }));
 }
 

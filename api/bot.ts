@@ -12,11 +12,20 @@ import {
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
 import {
   formatSafeDbErrorForAdmin,
+  getDigestDays,
+  getMetaValue,
+  getStockCardRows,
+  getUserState,
   replaceStock,
+  saveUserState,
+  searchStockItems,
   subscribeUser,
   toggleSubscriber,
   unsubscribeUser,
   type ReplaceStockResult,
+  type SearchItemsPage,
+  type StockSeriesEntry,
+  type UserSearchState,
 } from '../lib/db';
 import {
   formatStockUploadReport,
@@ -24,6 +33,11 @@ import {
   StockImportError,
   type StockRowInput,
 } from '../lib/stockImport';
+import {
+  formatItemCardView,
+  formatSearchResultsView,
+  SEARCH_PAGE_SIZE,
+} from '../lib/stockSearch';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ для JSON webhook
 const MAX_STOCK_FILE_BYTES = 20 * 1024 * 1024; // 20 МБ для файлов остатков
@@ -37,8 +51,27 @@ export interface SubscriptionStore {
   toggleSubscriber(telegramId: number): Promise<boolean>;
 }
 
+export interface SearchStore {
+  searchItems(params: {
+    query: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<SearchItemsPage>;
+  getCardRows(itemKey: string): Promise<StockSeriesEntry[]>;
+  getUserState(telegramId: number): Promise<UserSearchState | null>;
+  saveUserState(params: {
+    telegramId: number;
+    lastQuery: string;
+    lastPage?: number;
+  }): Promise<void>;
+  getLastSync(): Promise<string | null>;
+  getDigestDays(): Promise<number>;
+}
+
 export interface BotDependencies {
   subscriptions?: SubscriptionStore;
+  search?: SearchStore;
+  now?: () => Date;
   replaceStock?: (params: {
     rows: StockRowInput[];
     uploadedBy: number;
@@ -51,6 +84,15 @@ const defaultSubscriptionStore: SubscriptionStore = {
   subscribeUser: (telegramId) => subscribeUser(telegramId),
   unsubscribeUser: (telegramId) => unsubscribeUser(telegramId),
   toggleSubscriber: (telegramId) => toggleSubscriber(telegramId),
+};
+
+const defaultSearchStore: SearchStore = {
+  searchItems: (params) => searchStockItems(params),
+  getCardRows: (itemKey) => getStockCardRows(itemKey),
+  getUserState: (telegramId) => getUserState(telegramId),
+  saveUserState: (params) => saveUserState(params),
+  getLastSync: () => getMetaValue('last_sync'),
+  getDigestDays: () => getDigestDays(),
 };
 
 /**
@@ -102,6 +144,8 @@ export function createBot(
 ): Bot {
   const bot = new Bot(config.botToken);
   const subscriptions = botDeps?.subscriptions ?? defaultSubscriptionStore;
+  const searchStore = botDeps?.search ?? defaultSearchStore;
+  const getNow = botDeps?.now ?? (() => new Date());
   const saveStock = botDeps?.replaceStock ?? ((params) => replaceStock(params));
   const fetchDocument =
     botDeps?.downloadDocument ??
@@ -184,7 +228,9 @@ export function createBot(
 
   // Обработка кнопок постоянной клавиатуры (доступна только одобренным и админам)
   bot.hears(KEYBOARD_BUTTONS.search, async (ctx: Context) => {
-    await ctx.reply('Напишите название препарата, который хотите найти.');
+    await ctx.reply(
+      'Напишите название препарата, номер серии или код из 1С (минимум 2 символа).',
+    );
   });
 
   bot.hears(KEYBOARD_BUTTONS.expiring, async (ctx: Context) => {
@@ -326,10 +372,257 @@ export function createBot(
     }
   });
 
-  // Заглушка для прочих сообщений от одобренных пользователей (поиск добавляется на следующем этапе)
+  // Листание страниц результатов и возврат к списку: p:<номер страницы>
+  bot.callbackQuery(/^p:(\d+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+
+    const requestedPage = Number(ctx.match[1]);
+    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+      await ctx.answerCallbackQuery({ text: 'Некорректный номер страницы.' }).catch(() => {});
+      return;
+    }
+
+    try {
+      const userState = await searchStore.getUserState(ctx.from.id);
+      const savedQuery = userState?.last_query?.trim();
+      if (!savedQuery) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'История поиска не найдена. Отправьте новый запрос в чат.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      let actualPage = requestedPage;
+      let pageData = await searchStore.searchItems({
+        query: savedQuery,
+        limit: SEARCH_PAGE_SIZE,
+        offset: (actualPage - 1) * SEARCH_PAGE_SIZE,
+      });
+
+      if (pageData.totalCount === 0) {
+        await searchStore.saveUserState({
+          telegramId: ctx.from.id,
+          lastQuery: savedQuery,
+          lastPage: 1,
+        });
+        const emptyText = `Ничего не найдено по запросу «${savedQuery}». Попробуйте часть названия, номер серии или код.`;
+        await ctx.editMessageText(emptyText).catch(async () => {
+          await ctx.reply(emptyText);
+        });
+        await ctx.answerCallbackQuery().catch(() => {});
+        return;
+      }
+
+      const totalPages = Math.max(
+        1,
+        Math.ceil(pageData.totalCount / SEARCH_PAGE_SIZE),
+      );
+      if (actualPage > totalPages) {
+        actualPage = totalPages;
+        pageData = await searchStore.searchItems({
+          query: savedQuery,
+          limit: SEARCH_PAGE_SIZE,
+          offset: (actualPage - 1) * SEARCH_PAGE_SIZE,
+        });
+      }
+
+      await searchStore.saveUserState({
+        telegramId: ctx.from.id,
+        lastQuery: savedQuery,
+        lastPage: actualPage,
+      });
+
+      const view = formatSearchResultsView({
+        query: savedQuery,
+        items: pageData.items,
+        page: actualPage,
+        totalCount: pageData.totalCount,
+      });
+
+      try {
+        await ctx.editMessageText(view.text, {
+          reply_markup: view.replyMarkup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(view.text, { reply_markup: view.replyMarkup });
+        }
+      }
+
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка пагинации поиска (callback p:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Произошла ошибка при загрузке результатов. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Открытие карточки препарата по коду: i:<code>
+  bot.callbackQuery(/^i:(.+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+
+    const itemKey = ctx.match[1];
+    try {
+      const [seriesRows, userState, lastSync, digestDays] = await Promise.all([
+        searchStore.getCardRows(itemKey),
+        searchStore.getUserState(ctx.from.id),
+        searchStore.getLastSync(),
+        searchStore.getDigestDays(),
+      ]);
+
+      if (seriesRows.length === 0) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Позиция не найдена или остатки по ней закончились.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const backToPage =
+        userState?.last_page && userState.last_page >= 1
+          ? userState.last_page
+          : 1;
+
+      const card = formatItemCardView({
+        nomenclature: seriesRows[0].nomenclature,
+        code: seriesRows[0].code,
+        seriesRows,
+        lastSync,
+        digestDays,
+        showPrices: config.showPrices,
+        backToPage,
+        now: getNow(),
+      });
+
+      try {
+        await ctx.editMessageText(card.text, {
+          reply_markup: card.replyMarkup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(card.text, { reply_markup: card.replyMarkup });
+        }
+      }
+
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка открытия карточки препарата (callback i:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось загрузить карточку препарата. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Ручной поиск: любое текстовое сообщение, кроме команд и кнопок клавиатуры
+  bot.on('message:text', async (ctx: Context) => {
+    if (!ctx.from || !ctx.message?.text) {
+      return;
+    }
+
+    const query = ctx.message.text.trim();
+    if (query.startsWith('/')) {
+      await ctx.reply(
+        'Неизвестная команда. Используйте /help для справки или отправьте запрос для поиска.',
+      );
+      return;
+    }
+
+    if (query.length < 2) {
+      await ctx.reply(
+        'Запрос слишком короткий. Введите минимум 2 символа: название препарата, номер серии или код.',
+      );
+      return;
+    }
+
+    try {
+      await searchStore.saveUserState({
+        telegramId: ctx.from.id,
+        lastQuery: query,
+        lastPage: 1,
+      });
+
+      const pageData = await searchStore.searchItems({
+        query,
+        limit: SEARCH_PAGE_SIZE,
+        offset: 0,
+      });
+
+      if (pageData.totalCount === 0 || pageData.items.length === 0) {
+        await ctx.reply(
+          `Ничего не найдено по запросу «${query}». Попробуйте часть названия, номер серии или код.`,
+        );
+        return;
+      }
+
+      // Если найдена ровно одна позиция — сразу показываем карточку без списка
+      if (pageData.totalCount === 1 && pageData.items.length === 1) {
+        const target = pageData.items[0];
+        const [seriesRows, lastSync, digestDays] = await Promise.all([
+          searchStore.getCardRows(target.item_key),
+          searchStore.getLastSync(),
+          searchStore.getDigestDays(),
+        ]);
+
+        if (seriesRows.length === 0) {
+          await ctx.reply(
+            `Ничего не найдено по запросу «${query}». Попробуйте часть названия, номер серии или код.`,
+          );
+          return;
+        }
+
+        const card = formatItemCardView({
+          nomenclature: seriesRows[0].nomenclature,
+          code: seriesRows[0].code,
+          seriesRows,
+          lastSync,
+          digestDays,
+          showPrices: config.showPrices,
+          backToPage: null,
+          now: getNow(),
+        });
+
+        await ctx.reply(card.text, { reply_markup: card.replyMarkup });
+        return;
+      }
+
+      const view = formatSearchResultsView({
+        query,
+        items: pageData.items,
+        page: 1,
+        totalCount: pageData.totalCount,
+      });
+
+      await ctx.reply(view.text, { reply_markup: view.replyMarkup });
+    } catch (error) {
+      console.error('Ошибка ручного поиска в Supabase:', error);
+      await ctx.reply(
+        'Произошла ошибка при поиске в базе данных. Попробуйте позже.',
+      );
+    }
+  });
+
+  // Прочие нетекстовые сообщения (стикеры, фото, голос и т.д.)
   bot.on('message', async (ctx: Context) => {
     await ctx.reply(
-      'Модуль поиска по базе аптеки пока не подключён. Используйте /help для справки или /ping для проверки.',
+      'Для поиска отправьте текстовое сообщение: название препарата, номер серии или код.',
     );
   });
 

@@ -303,23 +303,49 @@ export function registerAccessControl(
     const userId = ctx.from.id;
     const isAdmin = config.adminIdSet.has(userId);
 
-    // Обработка нажатий инлайн-кнопок разрешена только администраторам
+    // Инлайн-кнопки управления заявками (access:*) доступны только администраторам,
+    // остальные кнопки (карточка препарата, пагинация поиска) — одобренным и администраторам
     if (ctx.callbackQuery) {
-      if (!isAdmin) {
-        const existing = await store.getBotUser(userId);
-        if (existing?.status === 'blocked') {
+      const callbackData = ctx.callbackQuery.data ?? '';
+      if (callbackData.startsWith('access:')) {
+        if (!isAdmin) {
+          const existing = await store.getBotUser(userId);
+          if (existing?.status === 'blocked') {
+            return;
+          }
+          await ctx
+            .answerCallbackQuery({
+              text: 'Действие доступно только администраторам.',
+              show_alert: true,
+            })
+            .catch(() => {});
           return;
         }
-        await ctx
-          .answerCallbackQuery({
-            text: 'Действие доступно только администраторам.',
-            show_alert: true,
-          })
-          .catch(() => {});
+
+        await next();
         return;
       }
 
-      await next();
+      if (isAdmin) {
+        await next();
+        return;
+      }
+
+      const existing = await store.getBotUser(userId);
+      if (existing?.status === 'blocked') {
+        return;
+      }
+      if (existing?.status === 'approved') {
+        await next();
+        return;
+      }
+
+      await ctx
+        .answerCallbackQuery({
+          text: 'Доступ к боту пока не одобрен администратором.',
+          show_alert: true,
+        })
+        .catch(() => {});
       return;
     }
 

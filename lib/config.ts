@@ -11,6 +11,7 @@ export interface AppConfig {
   adminIds: number[];
   adminIdSet: ReadonlySet<number>;
   cronSecret: string;
+  showPrices: boolean;
 }
 
 const REQUIRED_ENV_KEYS = [
@@ -111,6 +112,8 @@ export function parseConfig(
     }
   }
 
+  const showPrices = env.SHOW_PRICES?.trim().toLowerCase() === 'true';
+
   return {
     botToken,
     telegramWebhookSecret,
@@ -119,6 +122,7 @@ export function parseConfig(
     adminIds,
     adminIdSet: seen,
     cronSecret,
+    showPrices,
   };
 }
 
