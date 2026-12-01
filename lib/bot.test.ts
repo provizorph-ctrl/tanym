@@ -1202,85 +1202,164 @@ test('stockImport strips NUL bytes and formatSafeDbErrorForAdmin masks secrets a
   assert.match(maskedMsg, /\[HIDDEN\]/);
 });
 
-test('stockSearch formats series prices, Almaty expiry badges, duplicate names, pagination, and 25-series cap', async () => {
+test('stockSearch formats normalized queries, parsed series, numbered results list with compact buttons, and card view', async () => {
   const {
     daysUntilExpiry,
     formatItemCardView,
     formatSearchResultsView,
     formatSeriesDisplay,
     getAlmatyTodayIso,
+    normalizeSearchQuery,
   } = await import('./stockSearch');
 
-  // 1. Отрезание ценового хвоста по умолчанию и показ при SHOW_PRICES=true
+  // 1. Нормализация: ё -> е, символы ® и знаки препинания заменяются на пробел
+  assert.equal(
+    normalizeSearchQuery('Сандиммун® Неорал® 100 мг (№50)'),
+    'сандиммун неорал 100 мг 50',
+  );
+
+  // 2. Разбор строки серии по запятым (номер [маркир.] · СТРАНА, без даты и цены)
   assert.equal(
     formatSeriesDisplay('В4004, 01.05.27, ИНДИЯ , 19 800,00', false),
-    'В4004, 01.05.27, ИНДИЯ',
+    'В4004 · ИНДИЯ',
   );
   assert.equal(
-    formatSeriesDisplay('S-10, ц 1 250,50', false),
-    'S-10',
+    formatSeriesDisplay('PR1441 маркир., 28.02.27, ГЕРМАНИЯ, 15 000,00', false),
+    'PR1441 маркир. · ГЕРМАНИЯ',
+  );
+  assert.equal(
+    formatSeriesDisplay('PR1441, маркир., 28.02.27, ГЕРМАНИЯ, 15000', false),
+    'PR1441 маркир. · ГЕРМАНИЯ',
+  );
+  assert.equal(
+    formatSeriesDisplay('Нестандартная серия, доп. текст, примечание, 1 250,50', false),
+    'Нестандартная серия, доп. текст, примечание',
   );
   assert.equal(
     formatSeriesDisplay('В4004, 01.05.27, ИНДИЯ , 19 800,00', true),
     'В4004, 01.05.27, ИНДИЯ , 19 800,00',
   );
 
-  // 2. Расчёт даты по Asia/Almaty (UTC+5): 20:00 UTC уже следующий день в Алматы
+  // 3. Расчёт даты по Asia/Almaty (UTC+5): 20:00 UTC уже следующий день в Алматы
   const almatyDate = getAlmatyTodayIso(new Date('2026-12-01T20:00:00Z'));
   assert.equal(almatyDate, '2026-12-02');
   assert.equal(daysUntilExpiry('2026-12-01', almatyDate), -1);
   assert.equal(daysUntilExpiry('2026-12-10', almatyDate), 8);
 
-  // 3. Список результатов: 45 символов, 4 цифры кода при совпадении названий, пагинация
+  // 4. Нумерованный список результатов (до 80 символов), значки ❌/⚠️, компактные кнопки 1..N и индикатор «Стр. X/Y»
   const listView = formatSearchResultsView({
-    query: 'аспирин',
+    query: 'натрия',
     page: 1,
     totalCount: 21,
     pageSize: 8,
+    digestDays: 90,
+    now: new Date('2026-12-01T10:00:00Z'),
     items: [
       {
         item_key: '00000011111',
         code: '00000011111',
-        nomenclature: 'Очень длинное наименование препарата которое точно превышает сорок пять символов в кнопке',
-        total_quantity: 12,
-        nearest_expiry: '2027-01-01',
+        nomenclature: 'Очень длинное наименование раствора натрия хлорида которое точно превышает восемьдесят символов для проверки обрезки в списке',
+        total_quantity: 670,
+        nearest_expiry: '2027-02-28',
+        is_fuzzy: false,
       },
       {
         item_key: '00000022222',
         code: '00000022222',
-        nomenclature: 'Аспирин 500 мг',
+        nomenclature: 'Натрия хлорид 0.9%',
         total_quantity: 50,
-        nearest_expiry: '2027-01-01',
+        nearest_expiry: '2026-11-30',
+        is_fuzzy: false,
       },
       {
         item_key: '00000033333',
         code: '00000033333',
-        nomenclature: 'Аспирин 500 мг',
+        nomenclature: 'Натрия тиосульфат',
         total_quantity: 30,
-        nearest_expiry: '2027-06-01',
+        nearest_expiry: '2028-06-01',
+        is_fuzzy: false,
+      },
+      {
+        item_key: '00000044444',
+        code: '00000044444',
+        nomenclature: 'Натрия гидрокарбонат',
+        total_quantity: 15,
+        nearest_expiry: null,
+        is_fuzzy: false,
       },
     ],
   });
-  assert.match(listView.text, /Стр\. 1\/3, найдено 21/);
+  assert.match(listView.text, /^Найдено 21 по запросу «натрия»/);
+  assert.match(listView.text, /1\. .+… — 670 шт\. · ⚠️ до 28\.02\.2027/);
+  assert.match(listView.text, /2\. Натрия хлорид 0\.9% — 50 шт\. · ❌ до 30\.11\.2026/);
+  assert.match(listView.text, /3\. Натрия тиосульфат — 30 шт\. · до 01\.06\.2028/);
+  assert.match(listView.text, /4\. Натрия гидрокарбонат — 15 шт\.(?! ·)/m);
+
   const rows = listView.replyMarkup.inline_keyboard;
-  const firstBtn = rows[0][0] as { text: string; callback_data: string };
-  assert.ok(firstBtn.text.length <= 55);
-  assert.equal(firstBtn.callback_data, 'i:00000011111');
-  assert.equal((rows[1][0] as { text: string }).text, 'Аспирин 500 мг (2222) — 50');
-  assert.equal((rows[2][0] as { text: string }).text, 'Аспирин 500 мг (3333) — 30');
   assert.deepEqual(
-    rows[3].map((b) => (b as { callback_data: string }).callback_data),
-    ['p:2'],
+    rows[0].map((b) => ({
+      text: (b as { text: string }).text,
+      data: (b as { callback_data: string }).callback_data,
+    })),
+    [
+      { text: '1', data: 'i:00000011111' },
+      { text: '2', data: 'i:00000022222' },
+      { text: '3', data: 'i:00000033333' },
+      { text: '4', data: 'i:00000044444' },
+    ],
+  );
+  assert.deepEqual(
+    rows[1].map((b) => ({
+      text: (b as { text: string }).text,
+      data: (b as { callback_data: string }).callback_data,
+    })),
+    [
+      { text: 'Стр. 1/3', data: 'noop' },
+      { text: 'Вперёд ➡️', data: 'p:2' },
+    ],
   );
 
-  // 4. Карточка: сортировка серий, значки ❌ / ⚠️ / «срок не указан», ограничение 25 серий и кнопка возврата
+  // 5. Заголовок is_fuzzy и предупреждение «Уточните запрос.» при > 30 результатах
+  const fuzzyManyView = formatSearchResultsView({
+    query: 'парацитамол',
+    page: 2,
+    totalCount: 35,
+    pageSize: 8,
+    isFuzzy: true,
+    digestDays: 90,
+    now: new Date('2026-12-01T10:00:00Z'),
+    items: [
+      {
+        item_key: '00000055555',
+        code: '00000055555',
+        nomenclature: 'Парацетамол 500 мг',
+        total_quantity: 120,
+        nearest_expiry: null,
+        is_fuzzy: true,
+      },
+    ],
+  });
+  assert.match(fuzzyManyView.text, /^Точных совпадений нет\. Возможно, вы искали:\nУточните запрос\./);
+  assert.deepEqual(
+    fuzzyManyView.replyMarkup.inline_keyboard[1].map((b) => ({
+      text: (b as { text: string }).text,
+      data: (b as { callback_data: string }).callback_data,
+    })),
+    [
+      { text: '⬅️ Назад', data: 'p:1' },
+      { text: 'Стр. 2/5', data: 'noop' },
+      { text: 'Вперёд ➡️', data: 'p:3' },
+    ],
+  );
+
+  // 6. Карточка: 💊 Название, Код · Всего, серии по возрастанию срока с днями и просрочкой
   const smallCard = formatItemCardView({
-    nomenclature: 'Катетер F4',
-    code: '00000048855',
+    nomenclature: 'Сандиммун® Неорал® капсулы 100 мг',
+    code: '00000049001',
     seriesRows: [
-      { code: '00000048855', nomenclature: 'Катетер F4', series: 'S-1, 1 500,00', expiry_date: null, quantity: 2 },
-      { code: '00000048855', nomenclature: 'Катетер F4', series: 'S-2, 1 500,00', expiry_date: '2026-11-30', quantity: 2 },
-      { code: '00000048855', nomenclature: 'Катетер F4', series: 'S-3, 1 500,00', expiry_date: '2027-01-15', quantity: 2 },
+      { code: '00000049001', nomenclature: 'Сандиммун® Неорал® капсулы 100 мг', series: 'S-1, 1 500,00', expiry_date: null, quantity: 2 },
+      { code: '00000049001', nomenclature: 'Сандиммун® Неорал® капсулы 100 мг', series: 'OLD01, 01.11.25, ШВЕЙЦАРИЯ, 1 500,00', expiry_date: '2025-10-31', quantity: 5 },
+      { code: '00000049001', nomenclature: 'Сандиммун® Неорал® капсулы 100 мг', series: 'PR1441, 28.02.27, ГЕРМАНИЯ, 19 800,00', expiry_date: '2027-02-28', quantity: 100 },
     ],
     lastSync: '01.12.2026 16:57',
     digestDays: 90,
@@ -1288,12 +1367,23 @@ test('stockSearch formats series prices, Almaty expiry badges, duplicate names, 
     backToPage: 2,
     now: new Date('2026-12-01T10:00:00Z'),
   });
-  assert.match(smallCard.text, /Общий остаток: 6/);
-  assert.match(smallCard.text, /• S-2 — ❌ 30\.11\.2026 — ост\. 2/);
-  assert.match(smallCard.text, /• S-3 — ⚠️ 15\.01\.2027 — ост\. 2/);
-  assert.match(smallCard.text, /• S-1 — срок не указан — ост\. 2/);
-  assert.match(smallCard.text, /Данные на: 01\.12\.2026 16:57/);
-  assert.equal(smallCard.text.includes('1 500,00'), false);
+  assert.match(smallCard.text, /^💊 Сандиммун® Неорал® капсулы 100 мг/);
+  assert.match(smallCard.text, /Код: 00000049001 · Всего: 107 шт\./);
+  assert.match(smallCard.text, /Серии \(по возрастанию срока\):/);
+  assert.match(
+    smallCard.text,
+    /❌ OLD01 · ШВЕЙЦАРИЯ\n   до 31\.10\.2025 \(просрочено 396 дн\. назад\) · 5 шт\./,
+  );
+  assert.match(
+    smallCard.text,
+    /⚠️ PR1441 · ГЕРМАНИЯ\n   до 28\.02\.2027 \(через 89 дн\.\) · 100 шт\./,
+  );
+  assert.match(
+    smallCard.text,
+    /S-1\n   срок не указан · 2 шт\./,
+  );
+  assert.match(smallCard.text, /Данные на: 01\.12\.2026 16\.?57|Данные на: 01\.12\.2026 16:57/);
+  assert.equal(smallCard.text.includes('19 800,00'), false);
   const backBtn = smallCard.replyMarkup?.inline_keyboard[0][0] as {
     text: string;
     callback_data: string;
@@ -1304,7 +1394,7 @@ test('stockSearch formats series prices, Almaty expiry badges, duplicate names, 
   const manySeriesRows = Array.from({ length: 27 }, (_, idx) => ({
     code: '00000048855',
     nomenclature: 'Катетер F4',
-    series: `S-${idx + 1}, 1 500,00`,
+    series: `S-${idx + 1}, 01.05.28, ИНДИЯ, 1 500,00`,
     expiry_date: '2028-05-01',
     quantity: 2,
   }));
@@ -1318,11 +1408,11 @@ test('stockSearch formats series prices, Almaty expiry badges, duplicate names, 
     backToPage: 1,
     now: new Date('2026-12-01T10:00:00Z'),
   });
-  assert.match(cappedCard.text, /Общий остаток: 54/);
+  assert.match(cappedCard.text, /Всего: 54 шт\./);
   assert.match(cappedCard.text, /… и ещё 2 сер\. \(скрыто\)/);
 });
 
-test('manual search end-to-end flow: short query, empty, single-item card, multi-page navigation, and callback RBAC', async () => {
+test('manual search end-to-end flow: short query, empty, single-item card, fuzzy list, multi-page navigation, noop, and callback RBAC', async () => {
   const config = makeTestConfig({ adminIds: [1001] });
   const store = new InMemoryAccessStore();
   await store.upsertUserStatus({
@@ -1346,6 +1436,7 @@ test('manual search end-to-end flow: short query, empty, single-item card, multi
     nomenclature: `Препарат №${idx + 1}`,
     total_quantity: (idx + 1) * 5,
     nearest_expiry: '2027-06-01',
+    is_fuzzy: false,
   }));
 
   const bot = createBot(
@@ -1373,14 +1464,22 @@ test('manual search end-to-end flow: short query, empty, single-item card, multi
         },
         async searchItems({ query, limit = 8, offset = 0 }) {
           if (query === 'пусто') {
-            return { items: [], totalCount: 0 };
+            return { items: [], totalCount: 0, isFuzzy: false };
           }
           if (query === 'один') {
-            return { items: [multiItems[0]], totalCount: 1 };
+            return { items: [multiItems[0]], totalCount: 1, isFuzzy: false };
+          }
+          if (query === 'опечатка') {
+            return {
+              items: [{ ...multiItems[0], is_fuzzy: true }],
+              totalCount: 1,
+              isFuzzy: true,
+            };
           }
           return {
             items: multiItems.slice(offset, offset + limit),
             totalCount: multiItems.length,
+            isFuzzy: false,
           };
         },
         async getCardRows(itemKey) {
@@ -1434,37 +1533,61 @@ test('manual search end-to-end flow: short query, empty, single-item card, multi
   await bot.handleUpdate(makeMessageUpdate(302, 5001, 'пусто'));
   assert.match(String(calls.at(-1)?.payload.text), /Ничего не найдено по запросу «пусто»/);
 
-  // 4. Ровно одна позиция -> сразу карточка без списка
+  // 4. Ровно одна точная позиция -> сразу карточка без списка
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(303, 5001, 'один'));
   const singleCardText = String(calls.at(-1)?.payload.text);
-  assert.match(singleCardText, /Общий остаток: 25/);
-  assert.match(singleCardText, /В4004, 01\.05\.27, ИНДИЯ/);
+  assert.match(singleCardText, /^💊 Препарат 0001/);
+  assert.match(singleCardText, /Всего: 25 шт\./);
+  assert.match(singleCardText, /В4004 · ИНДИЯ/);
   assert.equal(singleCardText.includes('19 800,00'), false);
   assert.equal(calls.at(-1)?.payload.reply_markup, undefined);
 
-  // 5. Много результатов -> список 1/2, затем p:2 -> 2/2, затем i:0009 -> карточка с возвратом на p:2
+  // 5. Нечёткий результат -> показывается предупреждение «Точных совпадений нет» вместо автоперехода в карточку
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(310, 5001, 'опечатка'));
+  assert.match(String(calls.at(-1)?.payload.text), /Точных совпадений нет\. Возможно, вы искали:/);
+
+  // 6. Много результатов -> список с кнопками 1..8, затем p:2, затем noop, затем i:0009 -> карточка с возвратом на p:2
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(304, 5001, 'препарат'));
-  assert.match(String(calls.at(-1)?.payload.text), /Стр\. 1\/2, найдено 10/);
+  const listReply = calls.at(-1)?.payload;
+  assert.match(String(listReply?.text), /Найдено 10 по запросу «препарат»/);
+  assert.match(String(listReply?.text), /1\. Препарат №1 — 5 шт\./);
+  const listMarkup = listReply?.reply_markup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+  };
+  assert.equal(listMarkup.inline_keyboard[0].length, 8);
+  assert.equal(listMarkup.inline_keyboard[0][0].text, '1');
+  assert.equal(listMarkup.inline_keyboard[1][0].text, 'Стр. 1/2');
+  assert.equal(listMarkup.inline_keyboard[1][0].callback_data, 'noop');
   assert.equal(userStates.get(5001)?.last_query, 'препарат');
   assert.equal(userStates.get(5001)?.last_page, 1);
 
   calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(311, 5001, 'noop'));
+  assert.equal(calls.some((c) => c.method === 'answerCallbackQuery'), true);
+
+  calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(305, 5001, 'p:2'));
-  assert.match(String(calls.find((c) => c.method === 'editMessageText')?.payload.text), /Стр\. 2\/2, найдено 10/);
+  const page2Edit = calls.find((c) => c.method === 'editMessageText')?.payload;
+  assert.match(String(page2Edit?.text), /Найдено 10 по запросу «препарат»/);
+  const page2Markup = page2Edit?.reply_markup as {
+    inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+  };
+  assert.equal(page2Markup.inline_keyboard[1][1].text, 'Стр. 2/2');
   assert.equal(userStates.get(5001)?.last_page, 2);
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(306, 5001, 'i:0009'));
   const cardEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
-  assert.match(String(cardEdit?.text), /Код: 0009/);
+  assert.match(String(cardEdit?.text), /Код: 0009 · Всего: 25 шт\./);
   const backMarkup = cardEdit?.reply_markup as {
     inline_keyboard: Array<Array<{ callback_data: string }>>;
   };
   assert.equal(backMarkup.inline_keyboard[0][0].callback_data, 'p:2');
 
-  // 6. Проверка доступа к callback-кнопкам: blocked молчит, pending отклонён, approved не может access:*
+  // 7. Проверка доступа к callback-кнопкам: blocked молчит, pending отклонён, approved не может access:*
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(307, 5002, 'i:0009'));
   assert.equal(calls.length, 0);

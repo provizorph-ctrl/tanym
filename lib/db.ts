@@ -76,14 +76,16 @@ export interface SearchItemSummary {
   nomenclature: string;
   total_quantity: number;
   nearest_expiry: string | null;
+  is_fuzzy: boolean;
 }
 
 /**
- * Страница результатов поиска с общим числом найденных позиций.
+ * Страница результатов поиска с общим числом найденных позиций и флагом нечёткого поиска.
  */
 export interface SearchItemsPage {
   items: SearchItemSummary[];
   totalCount: number;
+  isFuzzy: boolean;
 }
 
 /**
@@ -642,23 +644,26 @@ export async function searchStockItems(
     nomenclature: string;
     total_quantity: number | string;
     nearest_expiry: string | null;
+    is_fuzzy?: boolean;
     total_count: number | string;
   }>;
 
   if (rows.length === 0) {
-    return { items: [], totalCount: 0 };
+    return { items: [], totalCount: 0, isFuzzy: false };
   }
 
   const totalCount = Number(rows[0].total_count) || 0;
+  const isFuzzy = rows.some((row) => Boolean(row.is_fuzzy));
   const items: SearchItemSummary[] = rows.map((row) => ({
     item_key: row.item_key,
     code: row.code ?? null,
     nomenclature: row.nomenclature,
     total_quantity: Number(row.total_quantity) || 0,
     nearest_expiry: row.nearest_expiry ?? null,
+    is_fuzzy: Boolean(row.is_fuzzy),
   }));
 
-  return { items, totalCount };
+  return { items, totalCount, isFuzzy };
 }
 
 /**
@@ -673,7 +678,7 @@ export async function getStockCardRows(
     const { data, error } = await db
       .from('stock')
       .select('code, nomenclature, series, expiry_date, quantity')
-      .is('code', null)
+      .or('code.is.null,code.eq.')
       .gt('quantity', 0);
 
     if (error) {
@@ -681,8 +686,13 @@ export async function getStockCardRows(
     }
 
     const crypto = await import('node:crypto');
+    // Нормализация должна полностью совпадать с SQL-функцией norm_text
     const normalize = (val: string) =>
-      val.toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+      val
+        .toLowerCase()
+        .replace(/ё/g, 'е')
+        .replace(/[^0-9a-zа-яәіңғүұқөһ]+/g, ' ')
+        .trim();
 
     return ((data ?? []) as Array<Record<string, unknown>>)
       .filter((row) => {

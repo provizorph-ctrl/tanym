@@ -229,20 +229,36 @@ begin
 end;
 $$;
 
--- Нормализация текста для поиска: нижний регистр, «ё» -> «е», схлопывание пробелов
-create or replace function public.normalize_search_text(input text)
+-- Удаляем устаревшие индекс и функцию нормализации от предыдущей версии схемы
+drop index if exists idx_stock_nomenclature_norm_trgm;
+drop function if exists public.normalize_search_text(text);
+
+-- Нормализация текста для поиска: нижний регистр, «ё» -> «е»,
+-- замена всего кроме букв (вкл. казахские) и цифр на пробел, обрезка краёв
+create or replace function public.norm_text(t text)
 returns text
 language sql
 immutable
 as $$
-  select trim(regexp_replace(replace(lower(coalesce(input, '')), 'ё', 'е'), '\s+', ' ', 'g'));
+  select btrim(
+    regexp_replace(
+      replace(lower(coalesce(t, '')), 'ё', 'е'),
+      '[^0-9a-zа-яәіңғүұқөһ]+',
+      ' ',
+      'g'
+    )
+  );
 $$;
 
--- Индекс по нормализованному наименованию для ускорения поиска
+-- Индекс по нормализованному наименованию для быстрого нечёткого поиска
 create index if not exists idx_stock_nomenclature_norm_trgm
-  on stock using gin (public.normalize_search_text(nomenclature) gin_trgm_ops);
+  on stock using gin (public.norm_text(nomenclature) gin_trgm_ops);
 
--- Поиск позиций по названию, серии или коду с группировкой по code и нечётким резервом (pg_trgm)
+-- Удаляем старую сигнатуру search_items, так как добавляется колонка is_fuzzy
+drop function if exists public.search_items(text, int, int);
+
+-- Поиск позиций по названию, серии или коду с группировкой по code.
+-- Если точных совпадений (все слова как подстроки) нет совсем, запускает нечёткий поиск pg_trgm (word_similarity >= 0.55).
 create or replace function public.search_items(
   q text,
   lim int default 8,
@@ -254,7 +270,7 @@ returns table (
   nomenclature text,
   total_quantity numeric,
   nearest_expiry date,
-  relevance double precision,
+  is_fuzzy boolean,
   total_count bigint
 )
 language plpgsql
@@ -263,89 +279,87 @@ security definer
 set search_path = public, extensions
 set statement_timeout = '30s'
 as $$
+#variable_conflict use_column
 declare
-  v_norm_q text;
-  v_words text[];
+  v_nq text := public.norm_text(q);
+  v_tokens text[];
   v_lim int := greatest(1, least(coalesce(lim, 8), 50));
   v_off int := greatest(0, coalesce(off, 0));
 begin
-  v_norm_q := public.normalize_search_text(q);
-  if v_norm_q = '' then
+  if length(v_nq) < 2 then
     return;
   end if;
 
-  v_words := regexp_split_to_array(v_norm_q, '\s+');
+  v_tokens := string_to_array(v_nq, ' ');
 
   return query
-  with grouped as (
+  with base as (
     select
       case
-        when nullif(trim(s.code), '') is not null and octet_length(trim(s.code)) <= 60
-          then trim(s.code)
-        else '~' || substr(md5(public.normalize_search_text(s.nomenclature)), 1, 16)
-      end as grp_key,
-      max(nullif(trim(s.code), '')) as grp_code,
-      min(s.nomenclature) as grp_nomenclature,
-      sum(s.quantity) as grp_qty,
-      min(s.expiry_date) as grp_nearest_expiry,
-      public.normalize_search_text(min(s.nomenclature)) as norm_nom,
-      public.normalize_search_text(coalesce(max(nullif(trim(s.code), '')), '')) as norm_code,
-      public.normalize_search_text(string_agg(coalesce(s.series, ''), ' ')) as norm_series
+        when nullif(btrim(s.code), '') is not null and octet_length(btrim(s.code)) <= 60
+          then btrim(s.code)
+        else '~' || substr(md5(public.norm_text(s.nomenclature)), 1, 16)
+      end as k,
+      nullif(btrim(s.code), '') as raw_code,
+      s.nomenclature as nom,
+      s.quantity as qty,
+      s.expiry_date as exp_date,
+      public.norm_text(s.nomenclature) as nn,
+      public.norm_text(s.code) as kn,
+      public.norm_text(s.nomenclature) || ' ' || public.norm_text(s.series) || ' ' || public.norm_text(s.code) as hay
     from public.stock s
     where s.quantity > 0
-    group by 1
   ),
-  evaluated as (
-    select
-      g.*,
-      (
-        select bool_and(
-          g.norm_nom like '%' || replace(replace(replace(w, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-          or g.norm_series like '%' || replace(replace(replace(w, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-          or g.norm_code like '%' || replace(replace(replace(w, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        )
-        from unnest(v_words) as w
-      ) as is_exact,
-      (g.norm_code <> '' and g.norm_code = v_norm_q) as is_full_code,
-      greatest(
-        word_similarity(v_norm_q, g.norm_nom),
-        similarity(v_norm_q, g.norm_nom),
-        word_similarity(v_norm_q, g.norm_series)
-      ) as trgm_score
-    from grouped g
+  exact as (
+    select b.k
+    from base b
+    where not exists (
+      select 1
+      from unnest(v_tokens) as t
+      where t <> '' and position(t in b.hay) = 0
+    )
+    group by b.k
   ),
-  counted as (
-    select
-      e.*,
-      count(*) filter (where e.is_exact) over() as exact_total
-    from evaluated e
+  fuzzy as (
+    select b.k
+    from base b
+    where not exists (select 1 from exact)
+      and word_similarity(v_nq, b.nn) >= 0.55
+    group by b.k
   ),
-  matched as (
+  picked as (
+    select e.k, false as fz from exact e
+    union all
+    select f.k, true as fz from fuzzy f
+  ),
+  agg as (
     select
-      c.grp_key as item_key,
-      c.grp_code as code,
-      c.grp_nomenclature as nomenclature,
-      c.grp_qty as total_quantity,
-      c.grp_nearest_expiry as nearest_expiry,
+      b.k as out_item_key,
+      max(b.raw_code) as out_code,
+      min(b.nom) as out_nomenclature,
+      sum(b.qty)::numeric as out_total_quantity,
+      min(b.exp_date)::date as out_nearest_expiry,
+      p.fz as out_is_fuzzy,
       case
-        when c.is_full_code then 3.0::double precision
-        when c.is_exact then (1.0 + coalesce(c.trgm_score, 0.0))::double precision
-        else coalesce(c.trgm_score, 0.0)::double precision
-      end as relevance
-    from counted c
-    where c.is_exact
-       or (c.exact_total < 8 and c.trgm_score >= 0.3)
+        when bool_or(b.kn <> '' and b.kn = v_nq) then 0
+        when bool_or(b.nn <> '' and left(b.nn, length(v_nq)) = v_nq) then 1
+        else 2
+      end as rnk,
+      max(word_similarity(v_nq, b.nn)) as sim
+    from base b
+    join picked p on p.k = b.k
+    group by b.k, p.fz
   )
   select
-    m.item_key,
-    m.code,
-    m.nomenclature,
-    m.total_quantity,
-    m.nearest_expiry,
-    m.relevance,
-    count(*) over() as total_count
-  from matched m
-  order by m.relevance desc, m.nomenclature asc
+    a.out_item_key,
+    a.out_code,
+    a.out_nomenclature,
+    a.out_total_quantity,
+    a.out_nearest_expiry,
+    a.out_is_fuzzy,
+    count(*) over() as out_total_count
+  from agg a
+  order by a.rnk asc, a.sim desc, a.out_nomenclature asc
   limit v_lim
   offset v_off;
 end;

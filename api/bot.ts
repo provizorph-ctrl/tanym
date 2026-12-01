@@ -398,11 +398,14 @@ export function createBot(
       }
 
       let actualPage = requestedPage;
-      let pageData = await searchStore.searchItems({
-        query: savedQuery,
-        limit: SEARCH_PAGE_SIZE,
-        offset: (actualPage - 1) * SEARCH_PAGE_SIZE,
-      });
+      let [pageData, digestDays] = await Promise.all([
+        searchStore.searchItems({
+          query: savedQuery,
+          limit: SEARCH_PAGE_SIZE,
+          offset: (actualPage - 1) * SEARCH_PAGE_SIZE,
+        }),
+        searchStore.getDigestDays(),
+      ]);
 
       if (pageData.totalCount === 0) {
         await searchStore.saveUserState({
@@ -442,6 +445,9 @@ export function createBot(
         items: pageData.items,
         page: actualPage,
         totalCount: pageData.totalCount,
+        isFuzzy: pageData.isFuzzy,
+        digestDays,
+        now: getNow(),
       });
 
       try {
@@ -465,6 +471,11 @@ export function createBot(
         })
         .catch(() => {});
     }
+  });
+
+  // Индикатор текущей страницы («Стр. X/Y») не выполняет перехода, но закрывает спиннер Telegram
+  bot.callbackQuery('noop', async (ctx) => {
+    await ctx.answerCallbackQuery().catch(() => {});
   });
 
   // Открытие карточки препарата по коду: i:<code>
@@ -559,11 +570,14 @@ export function createBot(
         lastPage: 1,
       });
 
-      const pageData = await searchStore.searchItems({
-        query,
-        limit: SEARCH_PAGE_SIZE,
-        offset: 0,
-      });
+      const [pageData, digestDays] = await Promise.all([
+        searchStore.searchItems({
+          query,
+          limit: SEARCH_PAGE_SIZE,
+          offset: 0,
+        }),
+        searchStore.getDigestDays(),
+      ]);
 
       if (pageData.totalCount === 0 || pageData.items.length === 0) {
         await ctx.reply(
@@ -572,13 +586,13 @@ export function createBot(
         return;
       }
 
-      // Если найдена ровно одна позиция — сразу показываем карточку без списка
-      if (pageData.totalCount === 1 && pageData.items.length === 1) {
+      // Если найдена ровно одна точная позиция — сразу показываем карточку без списка.
+      // При нечётком совпадении показываем список с пояснением «Возможно, вы искали:».
+      if (!pageData.isFuzzy && pageData.totalCount === 1 && pageData.items.length === 1) {
         const target = pageData.items[0];
-        const [seriesRows, lastSync, digestDays] = await Promise.all([
+        const [seriesRows, lastSync] = await Promise.all([
           searchStore.getCardRows(target.item_key),
           searchStore.getLastSync(),
-          searchStore.getDigestDays(),
         ]);
 
         if (seriesRows.length === 0) {
@@ -608,6 +622,9 @@ export function createBot(
         items: pageData.items,
         page: 1,
         totalCount: pageData.totalCount,
+        isFuzzy: pageData.isFuzzy,
+        digestDays,
+        now: getNow(),
       });
 
       await ctx.reply(view.text, { reply_markup: view.replyMarkup });
