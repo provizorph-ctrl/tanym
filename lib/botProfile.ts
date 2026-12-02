@@ -64,20 +64,15 @@ export const ADMIN_COMMANDS: readonly BotCommand[] = [
 export const KEYBOARD_BUTTONS = {
   search: '🔍 Поиск',
   expiring: '⏰ Скоро истекают',
-  subscribe: '🔔 Подписка',
-  help: 'ℹ️ Помощь',
 } as const;
 
 /**
- * Создаёт постоянную reply-клавиатуру для одобренных пользователей.
+ * Создаёт постоянную reply-клавиатуру из одной строки (две кнопки) для одобренных пользователей.
  */
 export function createMainKeyboard(): Keyboard {
   return new Keyboard()
     .text(KEYBOARD_BUTTONS.search)
     .text(KEYBOARD_BUTTONS.expiring)
-    .row()
-    .text(KEYBOARD_BUTTONS.subscribe)
-    .text(KEYBOARD_BUTTONS.help)
     .resized()
     .persistent();
 }
@@ -99,7 +94,7 @@ export function buildStartText(): string {
 }
 
 /**
- * Текст справки для команды /help и кнопки «ℹ️ Помощь».
+ * Текст справки для команды /help.
  */
 export function buildHelpText(isAdmin: boolean): string {
   const lines = [
@@ -116,7 +111,7 @@ export function buildHelpText(isAdmin: boolean): string {
     '',
     'Остальные разделы:',
     '• Истекающие сроки — кнопка «⏰ Скоро истекают».',
-    '• Утренняя рассылка — кнопка «🔔 Подписка» (включает/выключает подписку) или команды /subscribe и /unsubscribe.',
+    '• Утренняя рассылка — команды /subscribe и /unsubscribe.',
     '• Проверка работы — /ping.',
   ];
 

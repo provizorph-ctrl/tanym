@@ -237,24 +237,6 @@ export function createBot(
     await ctx.reply('Раздел в разработке');
   });
 
-  bot.hears(KEYBOARD_BUTTONS.subscribe, async (ctx: Context) => {
-    if (!ctx.from) {
-      return;
-    }
-    const isNowSubscribed = await subscriptions.toggleSubscriber(ctx.from.id);
-    const statusText = isNowSubscribed
-      ? 'Подписка включена: вы будете получать утреннюю рассылку по препаратам с истекающим сроком годности.'
-      : 'Подписка отключена: вы больше не будете получать утреннюю рассылку.';
-    await ctx.reply(statusText);
-  });
-
-  bot.hears(KEYBOARD_BUTTONS.help, async (ctx: Context) => {
-    const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
-    await ctx.reply(buildHelpText(isAdmin), {
-      reply_markup: createMainKeyboard(),
-    });
-  });
-
   // Загрузка остатков файлом (.csv или .json до 20 МБ) — только для администраторов
   bot.on('message:document', async (ctx: Context) => {
     if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
