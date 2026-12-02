@@ -211,7 +211,33 @@ export function formatSeriesDisplay(
 }
 
 /**
- * Формирует статус срока годности (единый формат для списка результатов и карточки):
+ * Формирует компактный статус срока годности для списка результатов под мобильный экран:
+ * - просрочен: «❌ просрочен» (без даты)
+ * - истекает в пределах digest_days: «⚠️ до ДД.ММ.ГГГГ»
+ * - запас срока достаточный: «✅ до ДД.ММ.ГГГГ»
+ * - дата отсутствует: «срок не указан»
+ */
+export function formatCompactExpiryStatus(
+  expiryDate: string | null,
+  todayAlmatyIso: string,
+  digestDays: number,
+): string {
+  if (!expiryDate) {
+    return 'срок не указан';
+  }
+  const daysLeft = daysUntilExpiry(expiryDate, todayAlmatyIso);
+  if (daysLeft < 0) {
+    return '❌ просрочен';
+  }
+  const ruDate = formatExpiryRu(expiryDate);
+  if (daysLeft <= digestDays) {
+    return `⚠️ до ${ruDate}`;
+  }
+  return `✅ до ${ruDate}`;
+}
+
+/**
+ * Формирует полный статус срока годности для карточки препарата:
  * - просрочен: «❌ просрочен ДД.ММ.ГГГГ»
  * - истекает в пределах digest_days: «⚠️ истекает ДД.ММ.ГГГГ (через N дн.)»
  * - запас срока достаточный: «✅ годен до ДД.ММ.ГГГГ»
@@ -240,7 +266,7 @@ export function formatExpiryStatus(
  * Формирует HTML-текст списка результатов поиска и компактную инлайн-клавиатуру:
  * - для каждой позиции 2 строки:
  *   «N. Название (до 80 символов)[ (код …NNNN)]»
- *   «   📦 <b>1 234 шт.</b> · статус срока»
+ *   «   📦 <b>1 234 шт.</b> · компактный статус срока»
  * - первый ряд кнопок: компактные номера «1» … «8»
  * - второй ряд кнопок (при totalPages > 1): «⬅️ Назад» / «Стр. X/Y» / «Вперёд ➡️»
  * - автоматически укорачивает названия (и при необходимости запрос), чтобы сообщение не превышало 4096 символов.
@@ -325,7 +351,7 @@ export function formatSearchResultsView(params: {
       }
 
       const qtyStr = formatQuantity(item.total_quantity);
-      const expiryStatus = formatExpiryStatus(
+      const expiryStatus = formatCompactExpiryStatus(
         item.nearest_expiry,
         todayAlmaty,
         digestDays,
@@ -402,14 +428,17 @@ export function formatItemCardView(params: {
   const totalQuantity = sorted.reduce((sum, row) => sum + row.quantity, 0);
 
   const safeNomenclature = escapeTelegramHtml(params.nomenclature);
-  const safeCode = params.code ? escapeTelegramHtml(params.code) : 'не указан';
+  // Оборачиваем код в <code>…</code>, чтобы Telegram не превращал его в ссылку-телефон и его можно было скопировать нажатием
+  const codeDisplay = params.code
+    ? `<code>${escapeTelegramHtml(params.code)}</code>`
+    : 'не указан';
   const safeLastSync = params.lastSync?.trim()
     ? escapeTelegramHtml(params.lastSync.trim())
     : 'нет данных';
 
   const headerLines = [
     `💊 <b>${safeNomenclature}</b>`,
-    `Код: ${safeCode} · Всего: <b>${formatQuantity(totalQuantity)} шт.</b>`,
+    `Код: ${codeDisplay} · Всего: <b>${formatQuantity(totalQuantity)} шт.</b>`,
     'Серии (по возрастанию срока):',
   ];
 

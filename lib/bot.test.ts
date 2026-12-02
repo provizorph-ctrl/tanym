@@ -655,12 +655,11 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
   const kb = createMainKeyboard();
   assert.equal(kb.resize_keyboard, true);
   assert.equal(kb.is_persistent, true);
+  assert.equal(kb.keyboard.length, 1);
   const labels = kb.keyboard.flat().map((btn) => (typeof btn === 'string' ? btn : btn.text));
   assert.deepEqual(labels, [
     KEYBOARD_BUTTONS.search,
     KEYBOARD_BUTTONS.expiring,
-    KEYBOARD_BUTTONS.subscribe,
-    KEYBOARD_BUTTONS.help,
   ]);
 
   assert.equal(buildHelpText(false).includes('/refresh'), false);
@@ -864,16 +863,21 @@ test('approved keyboard, subscription toggle, and /refresh admin command work en
   await bot.handleUpdate(makeMessageUpdate(103, 5001, KEYBOARD_BUTTONS.search));
   assert.match(String(calls.at(-1)?.payload.text), /Напишите название препарата/);
 
-  // Переключение подписки кнопкой
+  // Подписка/отписка и справка работают через команды /subscribe, /unsubscribe и /help
   calls.length = 0;
-  await bot.handleUpdate(makeMessageUpdate(104, 5001, KEYBOARD_BUTTONS.subscribe));
+  await bot.handleUpdate(makeMessageUpdate(104, 5001, '/subscribe'));
   assert.equal(subscribers.has(5001), true);
-  assert.match(String(calls.at(-1)?.payload.text), /Подписка включена/);
+  assert.match(String(calls.at(-1)?.payload.text), /подписались/i);
 
   calls.length = 0;
-  await bot.handleUpdate(makeMessageUpdate(105, 5001, KEYBOARD_BUTTONS.subscribe));
+  await bot.handleUpdate(makeMessageUpdate(105, 5001, '/unsubscribe'));
   assert.equal(subscribers.has(5001), false);
-  assert.match(String(calls.at(-1)?.payload.text), /Подписка отключена/);
+  assert.match(String(calls.at(-1)?.payload.text), /отписались/i);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(108, 5001, '/help'));
+  assert.match(String(calls.at(-1)?.payload.text), /Справка по работе с ботом/);
+  assert.equal((calls.at(-1)?.payload.reply_markup as { is_persistent?: boolean })?.is_persistent, true);
 
   // Не-админ не может вызвать /refresh
   calls.length = 0;
@@ -1251,7 +1255,7 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
   assert.equal(daysUntilExpiry('2026-12-01', almatyDate), -1);
   assert.equal(daysUntilExpiry('2026-12-10', almatyDate), 8);
 
-  // 4. Двухстрочный список результатов, 4 статуса срока, дубли (код …NNNN) и HTML-экранирование
+  // 4. Двухстрочный список результатов, 4 коротких статуса срока, дубли (код …NNNN) и HTML-экранирование
   const listView = formatSearchResultsView({
     query: 'натрия <тест>',
     page: 1,
@@ -1264,7 +1268,7 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
         item_key: '00000011111',
         code: '00000011111',
         nomenclature: 'Очень длинное наименование раствора натрия хлорида & <примеси> которое точно превышает восемьдесят символов',
-        total_quantity: 1234,
+        total_quantity: 100,
         nearest_expiry: '2027-02-28',
         is_fuzzy: false,
       },
@@ -1272,7 +1276,7 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
         item_key: '00000022222',
         code: '00000022222',
         nomenclature: 'Натрия хлорид 0.9%',
-        total_quantity: 50,
+        total_quantity: 972,
         nearest_expiry: '2026-11-30',
         is_fuzzy: false,
       },
@@ -1280,15 +1284,15 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
         item_key: '00000033333',
         code: '00000033333',
         nomenclature: 'Натрия хлорид 0.9%',
-        total_quantity: 19450,
-        nearest_expiry: '2028-06-01',
+        total_quantity: 6565,
+        nearest_expiry: '2029-08-20',
         is_fuzzy: false,
       },
       {
         item_key: '00000044444',
         code: '00000044444',
         nomenclature: 'Натрия гидрокарбонат',
-        total_quantity: 15,
+        total_quantity: 40,
         nearest_expiry: null,
         is_fuzzy: false,
       },
@@ -1297,19 +1301,19 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
   assert.match(listView.text, /^Найдено 21 по запросу «натрия &lt;тест&gt;»/);
   assert.match(
     listView.text,
-    /1\. .+?&amp; &lt;примеси&gt;.+?…\n   📦 <b>1 234 шт\.<\/b> · ⚠️ истекает 28\.02\.2027 \(через 89 дн\.\)/,
+    /1\. .+?&amp; &lt;примеси&gt;.+?…\n   📦 <b>100 шт\.<\/b> · ⚠️ до 28\.02\.2027/,
   );
   assert.match(
     listView.text,
-    /2\. Натрия хлорид 0\.9% \(код …2222\)\n   📦 <b>50 шт\.<\/b> · ❌ просрочен 30\.11\.2026/,
+    /2\. Натрия хлорид 0\.9% \(код …2222\)\n   📦 <b>972 шт\.<\/b> · ❌ просрочен$/m,
   );
   assert.match(
     listView.text,
-    /3\. Натрия хлорид 0\.9% \(код …3333\)\n   📦 <b>19 450 шт\.<\/b> · ✅ годен до 01\.06\.2028/,
+    /3\. Натрия хлорид 0\.9% \(код …3333\)\n   📦 <b>6 565 шт\.<\/b> · ✅ до 20\.08\.2029/,
   );
   assert.match(
     listView.text,
-    /4\. Натрия гидрокарбонат\n   📦 <b>15 шт\.<\/b> · срок не указан/,
+    /4\. Натрия гидрокарбонат\n   📦 <b>40 шт\.<\/b> · срок не указан/,
   );
 
   const rows = listView.replyMarkup.inline_keyboard;
@@ -1369,7 +1373,7 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
   });
   assert.match(fuzzyManyView.text, /^Точных совпадений нет\. Возможно, вы искали:\nУточните запрос\./);
 
-  // 7. Карточка: HTML-экранирование, жирный общий остаток и остаток серий, статусы как в списке
+  // 7. Карточка: HTML-экранирование, код в <code>, жирный общий остаток и остаток серий, полные статусы срока
   const smallCard = formatItemCardView({
     nomenclature: 'Раствор <A&B>',
     code: '00000049001',
@@ -1386,7 +1390,7 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
     now: new Date('2026-12-01T10:00:00Z'),
   });
   assert.match(smallCard.text, /^💊 <b>Раствор &lt;A&amp;B&gt;<\/b>/);
-  assert.match(smallCard.text, /Код: 00000049001 · Всего: <b>3 105 шт\.<\/b>/);
+  assert.match(smallCard.text, /Код: <code>00000049001<\/code> · Всего: <b>3 105 шт\.<\/b>/);
   assert.match(
     smallCard.text,
     /• OLD01 · ШВЕЙЦАРИЯ\n   <b>5 шт\.<\/b> · ❌ просрочен 31\.10\.2025/,
@@ -1410,6 +1414,16 @@ test('stockSearch formats HTML safely, groups thousands, marks duplicates, enfor
   };
   assert.equal(backBtn.text, '⬅️ К результатам');
   assert.equal(backBtn.callback_data, 'p:2');
+
+  const noCodeCard = formatItemCardView({
+    nomenclature: 'Бинт',
+    code: null,
+    seriesRows: [
+      { code: null, nomenclature: 'Бинт', series: null, expiry_date: null, quantity: 10 },
+    ],
+    lastSync: null,
+  });
+  assert.match(noCodeCard.text, /Код: не указан · Всего: <b>10 шт\.<\/b>/);
 
   const manySeriesRows = Array.from({ length: 27 }, (_, idx) => ({
     code: '00000048855',
@@ -1553,14 +1567,14 @@ test('manual search end-to-end flow: HTML parse_mode, short query, empty, single
   await bot.handleUpdate(makeMessageUpdate(302, 5001, 'пусто'));
   assert.match(String(calls.at(-1)?.payload.text), /Ничего не найдено по запросу «пусто»/);
 
-  // 4. Ровно одна точная позиция -> сразу карточка с parse_mode: 'HTML'
+  // 4. Ровно одна точная позиция -> сразу карточка с parse_mode: 'HTML' и кодом в <code>
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(303, 5001, 'один'));
   const singleReply = calls.at(-1)?.payload;
   assert.equal(singleReply?.parse_mode, 'HTML');
   const singleCardText = String(singleReply?.text);
   assert.match(singleCardText, /^💊 <b>Препарат 0001<\/b>/);
-  assert.match(singleCardText, /Всего: <b>1 250 шт\.<\/b>/);
+  assert.match(singleCardText, /Код: <code>0001<\/code> · Всего: <b>1 250 шт\.<\/b>/);
   assert.match(singleCardText, /В4004 · ИНДИЯ/);
   assert.equal(singleCardText.includes('19 800,00'), false);
   assert.equal(singleReply?.reply_markup, undefined);
@@ -1577,7 +1591,7 @@ test('manual search end-to-end flow: HTML parse_mode, short query, empty, single
   const listReply = calls.at(-1)?.payload;
   assert.equal(listReply?.parse_mode, 'HTML');
   assert.match(String(listReply?.text), /Найдено 10 по запросу «препарат»/);
-  assert.match(String(listReply?.text), /1\. Препарат №1\n   📦 <b>500 шт\.<\/b>/);
+  assert.match(String(listReply?.text), /1\. Препарат №1\n   📦 <b>500 шт\.<\/b> · ✅ до 01\.06\.2027/);
   const listMarkup = listReply?.reply_markup as {
     inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
   };
@@ -1605,7 +1619,7 @@ test('manual search end-to-end flow: HTML parse_mode, short query, empty, single
   await bot.handleUpdate(makeCallbackUpdate(306, 5001, 'i:0009'));
   const cardEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
   assert.equal(cardEdit?.parse_mode, 'HTML');
-  assert.match(String(cardEdit?.text), /Код: 0009 · Всего: <b>1 250 шт\.<\/b>/);
+  assert.match(String(cardEdit?.text), /Код: <code>0009<\/code> · Всего: <b>1 250 шт\.<\/b>/);
   const backMarkup = cardEdit?.reply_markup as {
     inline_keyboard: Array<Array<{ callback_data: string }>>;
   };
