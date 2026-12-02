@@ -732,3 +732,129 @@ export async function getStockCardRows(
   }));
 }
 
+/**
+ * Возвращает все активные серии (quantity > 0) с непустым сроком годности не позже cutoffIsoDate.
+ * Поле amount намеренно не запрашивается.
+ */
+export async function getExpiringStockRows(
+  cutoffIsoDate: string,
+  db: SupabaseClient = getDb(),
+): Promise<StockSeriesEntry[]> {
+  const batchSize = 1000;
+  const result: StockSeriesEntry[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('stock')
+      .select('code, nomenclature, series, expiry_date, quantity')
+      .gt('quantity', 0)
+      .not('expiry_date', 'is', null)
+      .lte('expiry_date', cutoffIsoDate)
+      .order('expiry_date', { ascending: true })
+      .order('nomenclature', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения истекающих позиций stock', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      result.push({
+        code: row.code ? String(row.code) : null,
+        nomenclature: String(row.nomenclature ?? ''),
+        series: row.series ? String(row.series) : null,
+        expiry_date: row.expiry_date ? String(row.expiry_date) : null,
+        quantity: Number(row.quantity) || 0,
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return result;
+}
+
+/**
+ * Возвращает список всех Telegram ID из таблицы subscribers.
+ */
+export async function listSubscribers(
+  db: SupabaseClient = getDb(),
+): Promise<number[]> {
+  const batchSize = 1000;
+  const ids: number[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('subscribers')
+      .select('telegram_id')
+      .order('telegram_id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения подписчиков subscribers', error);
+    }
+
+    const batch = (data ?? []) as Array<{ telegram_id: number | string }>;
+    for (const row of batch) {
+      const id = Number(row.telegram_id);
+      if (Number.isSafeInteger(id) && id > 0) {
+        ids.push(id);
+      }
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return ids;
+}
+
+/**
+ * Возвращает множество Telegram ID пользователей со статусом approved в таблице bot_users.
+ */
+export async function listApprovedUserIds(
+  db: SupabaseClient = getDb(),
+): Promise<Set<number>> {
+  const batchSize = 1000;
+  const ids = new Set<number>();
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('bot_users')
+      .select('telegram_id')
+      .eq('status', 'approved')
+      .order('telegram_id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения одобренных пользователей bot_users', error);
+    }
+
+    const batch = (data ?? []) as Array<{ telegram_id: number | string }>;
+    for (const row of batch) {
+      const id = Number(row.telegram_id);
+      if (Number.isSafeInteger(id) && id > 0) {
+        ids.add(id);
+      }
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return ids;
+}
+
+

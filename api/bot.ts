@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Bot, type Context } from 'grammy';
+import { Bot, InputFile, type Context } from 'grammy';
 import type { Update } from 'grammy/types';
 import { registerAccessControl, type AccessDependencies } from '../lib/access';
 import {
@@ -13,12 +13,14 @@ import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config
 import {
   formatSafeDbErrorForAdmin,
   getDigestDays,
+  getExpiringStockRows,
   getMetaValue,
   getStockCardRows,
   getUserState,
   replaceStock,
   saveUserState,
   searchStockItems,
+  setMetaValue,
   subscribeUser,
   toggleSubscriber,
   unsubscribeUser,
@@ -28,6 +30,13 @@ import {
   type UserSearchState,
 } from '../lib/db';
 import {
+  addDaysIso,
+  buildDigestReport,
+  DIGEST_MAX_DAYS,
+  DIGEST_MIN_DAYS,
+  parseSetDaysArg,
+} from '../lib/digest';
+import {
   formatStockUploadReport,
   parseStockFile,
   StockImportError,
@@ -36,6 +45,7 @@ import {
 import {
   formatItemCardView,
   formatSearchResultsView,
+  getAlmatyTodayIso,
   SEARCH_PAGE_SIZE,
 } from '../lib/stockSearch';
 
@@ -68,9 +78,18 @@ export interface SearchStore {
   getDigestDays(): Promise<number>;
 }
 
+export interface DigestBotStore {
+  getExpiringStockRows(cutoffIsoDate: string): Promise<StockSeriesEntry[]>;
+  getDigestDays(): Promise<number>;
+  setDigestDays(days: number): Promise<void>;
+  getLastSync(): Promise<string | null>;
+  getLastSyncIso(): Promise<string | null>;
+}
+
 export interface BotDependencies {
   subscriptions?: SubscriptionStore;
   search?: SearchStore;
+  digest?: DigestBotStore;
   now?: () => Date;
   replaceStock?: (params: {
     rows: StockRowInput[];
@@ -93,6 +112,14 @@ const defaultSearchStore: SearchStore = {
   saveUserState: (params) => saveUserState(params),
   getLastSync: () => getMetaValue('last_sync'),
   getDigestDays: () => getDigestDays(),
+};
+
+const defaultDigestStore: DigestBotStore = {
+  getExpiringStockRows: (cutoffIsoDate) => getExpiringStockRows(cutoffIsoDate),
+  getDigestDays: () => getDigestDays(),
+  setDigestDays: (days) => setMetaValue('digest_days', String(days)),
+  getLastSync: () => getMetaValue('last_sync'),
+  getLastSyncIso: () => getMetaValue('last_sync_iso'),
 };
 
 /**
@@ -145,11 +172,44 @@ export function createBot(
   const bot = new Bot(config.botToken);
   const subscriptions = botDeps?.subscriptions ?? defaultSubscriptionStore;
   const searchStore = botDeps?.search ?? defaultSearchStore;
+  const digestStore = botDeps?.digest ?? defaultDigestStore;
   const getNow = botDeps?.now ?? (() => new Date());
   const saveStock = botDeps?.replaceStock ?? ((params) => replaceStock(params));
   const fetchDocument =
     botDeps?.downloadDocument ??
     ((ctx, fileId) => downloadTelegramDocument(ctx, fileId, config.botToken));
+
+  /**
+   * Формирует и отправляет отчёт по истекающим срокам в чат инициатора запроса.
+   */
+  async function replyWithExpiringDigest(ctx: Context): Promise<void> {
+    const now = getNow();
+    const [digestDays, lastSyncFormatted, lastSyncIso] = await Promise.all([
+      digestStore.getDigestDays(),
+      digestStore.getLastSync(),
+      digestStore.getLastSyncIso(),
+    ]);
+    const todayAlmatyIso = getAlmatyTodayIso(now);
+    const cutoffIso = addDaysIso(todayAlmatyIso, digestDays);
+    const rows = await digestStore.getExpiringStockRows(cutoffIso);
+
+    const report = buildDigestReport({
+      rows,
+      digestDays,
+      lastSyncFormatted,
+      lastSyncIso,
+      now,
+    });
+
+    for (const msg of report.messages) {
+      await ctx.reply(msg, { parse_mode: 'HTML' });
+    }
+    if (report.csvBuffer) {
+      await ctx.replyWithDocument(
+        new InputFile(report.csvBuffer, report.csvFilename),
+      );
+    }
+  }
 
   // Глобальный перехватчик ошибок: бот не падает, пишет ошибку в лог
   // и отвечает пользователю нейтральным сообщением
@@ -226,6 +286,58 @@ export function createBot(
     await ctx.reply('бот работает');
   });
 
+  // Команда /expiring — ручной запрос отчёта по истекающим срокам
+  bot.command('expiring', async (ctx: Context) => {
+    try {
+      await replyWithExpiringDigest(ctx);
+    } catch (error) {
+      console.error('Ошибка формирования отчёта /expiring:', error);
+      await ctx.reply(
+        'Не удалось сформировать отчёт по срокам годности. Попробуйте позже.',
+      );
+    }
+  });
+
+  // Команда админа /digest_test — тестовый отчёт только для админа без изменения digest_last_date
+  bot.command('digest_test', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+    try {
+      await replyWithExpiringDigest(ctx);
+    } catch (error) {
+      console.error('Ошибка выполнения /digest_test:', error);
+      await ctx.reply(
+        'Не удалось сформировать тестовый отчёт. Попробуйте позже.',
+      );
+    }
+  });
+
+  // Команда админа /setdays N — настройка порога digest_days (от 7 до 365 дней)
+  bot.command('setdays', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    const days = parseSetDaysArg(ctx.message?.text);
+    if (days === null) {
+      await ctx.reply(
+        `Укажите целое число дней от ${DIGEST_MIN_DAYS} до ${DIGEST_MAX_DAYS}. Пример: /setdays 90`,
+      );
+      return;
+    }
+
+    try {
+      await digestStore.setDigestDays(days);
+      await ctx.reply(`Порог контроля сроков годности обновлён: ${days} дн.`);
+    } catch (error) {
+      console.error('Ошибка сохранения digest_days (/setdays):', error);
+      await ctx.reply('Не удалось сохранить настройку. Попробуйте позже.');
+    }
+  });
+
   // Обработка кнопок постоянной клавиатуры (доступна только одобренным и админам)
   bot.hears(KEYBOARD_BUTTONS.search, async (ctx: Context) => {
     await ctx.reply(
@@ -234,7 +346,14 @@ export function createBot(
   });
 
   bot.hears(KEYBOARD_BUTTONS.expiring, async (ctx: Context) => {
-    await ctx.reply('Раздел в разработке');
+    try {
+      await replyWithExpiringDigest(ctx);
+    } catch (error) {
+      console.error('Ошибка формирования отчёта по кнопке «Скоро истекают»:', error);
+      await ctx.reply(
+        'Не удалось сформировать отчёт по срокам годности. Попробуйте позже.',
+      );
+    }
   });
 
   // Загрузка остатков файлом (.csv или .json до 20 МБ) — только для администраторов

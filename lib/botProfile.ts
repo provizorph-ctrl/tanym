@@ -33,6 +33,7 @@ export const BOT_PROFILE: BotProfileConfig = {
  */
 export const USER_COMMANDS: readonly BotCommand[] = [
   { command: 'start', description: 'Приветствие и главное меню' },
+  { command: 'expiring', description: 'Препараты с истекающим сроком' },
   { command: 'help', description: 'Справка по работе с ботом' },
   { command: 'subscribe', description: 'Подписка на утреннюю рассылку' },
   { command: 'unsubscribe', description: 'Отписка от утренней рассылки' },
@@ -46,6 +47,8 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'users', description: 'Одобренные пользователи' },
   { command: 'block', description: 'Заблокировать пользователя по ID' },
   { command: 'unblock', description: 'Разблокировать пользователя по ID' },
+  { command: 'setdays', description: 'Порог сроков годности (7–365 дн.)' },
+  { command: 'digest_test', description: 'Тест утренней рассылки для админа' },
   { command: 'undo', description: 'Откатить остатки к резервной копии' },
   { command: 'refresh', description: 'Обновить оформление и команды бота' },
 ];
@@ -110,7 +113,7 @@ export function buildHelpText(isAdmin: boolean): string {
     '  — 00000048855 (по точному коду)',
     '',
     'Остальные разделы:',
-    '• Истекающие сроки — кнопка «⏰ Скоро истекают».',
+    '• Истекающие сроки — кнопка «⏰ Скоро истекают» или команда /expiring.',
     '• Утренняя рассылка — команды /subscribe и /unsubscribe.',
     '• Проверка работы — /ping.',
   ];
@@ -123,6 +126,8 @@ export function buildHelpText(isAdmin: boolean): string {
       '• /users — список одобренных пользователей',
       '• /block ID — заблокировать пользователя по Telegram ID',
       '• /unblock ID — разблокировать и одобрить пользователя по Telegram ID',
+      '• /setdays N — задать порог сроков годности (от 7 до 365 дней)',
+      '• /digest_test — отправить тестовый отчёт рассылки только себе',
       '• /undo — откатить остатки к резервной копии (повторно — вернуть обратно)',
       '• /refresh — принудительно обновить описание, команды и логотип бота',
       '• Загрузка остатков — отправьте боту файл .csv или .json (до 20 МБ; подпись force для принудительной замены)',

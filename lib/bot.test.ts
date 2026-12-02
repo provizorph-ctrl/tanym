@@ -478,7 +478,13 @@ test('HTTP handlers enforce Telegram secret_token and CRON_SECRET', async () => 
 
     const cronHandler = createDigestHandler({
       getMeta: async () => null,
+      setMeta: async () => {},
+      getExpiringStock: async () => [],
+      listSubscribers: async () => [],
+      listApprovedUserIds: async () => new Set(),
       sendMessage: async () => ({}),
+      sendDocument: async () => ({}),
+      sleep: async () => {},
     });
 
     // Cron without header -> 401
@@ -634,12 +640,13 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
 
   assert.deepEqual(
     USER_COMMANDS.map((c) => c.command),
-    ['start', 'help', 'subscribe', 'unsubscribe'],
+    ['start', 'expiring', 'help', 'subscribe', 'unsubscribe'],
   );
   assert.deepEqual(
     ADMIN_COMMANDS.map((c) => c.command),
     [
       'start',
+      'expiring',
       'help',
       'subscribe',
       'unsubscribe',
@@ -647,6 +654,8 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'users',
       'block',
       'unblock',
+      'setdays',
+      'digest_test',
       'undo',
       'refresh',
     ],
@@ -806,6 +815,7 @@ test('approved keyboard, subscription toggle, and /refresh admin command work en
       },
     },
     {
+      now: () => new Date('2026-12-01T10:00:00Z'),
       subscriptions: {
         async subscribeUser(id) {
           subscribers.add(id);
@@ -820,6 +830,21 @@ test('approved keyboard, subscription toggle, and /refresh admin command work en
           }
           subscribers.add(id);
           return true;
+        },
+      },
+      digest: {
+        async getExpiringStockRows() {
+          return [];
+        },
+        async getDigestDays() {
+          return 90;
+        },
+        async setDigestDays() {},
+        async getLastSync() {
+          return '01.12.2026 08:00';
+        },
+        async getLastSyncIso() {
+          return '2026-12-01T03:00:00Z';
         },
       },
     },
@@ -857,7 +882,10 @@ test('approved keyboard, subscription toggle, and /refresh admin command work en
 
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(102, 5001, KEYBOARD_BUTTONS.expiring));
-  assert.equal(calls.at(-1)?.payload.text, 'Раздел в разработке');
+  assert.equal(
+    calls.at(-1)?.payload.text,
+    'Сегодня нет препаратов с истекающим сроком',
+  );
 
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(103, 5001, KEYBOARD_BUTTONS.search));
@@ -1153,9 +1181,15 @@ test('document upload RBAC, force caption, /undo command, and cron stale reminde
     config,
     now: () => new Date('2026-12-01T08:00:00Z'),
     getMeta: async (key) => (key === 'last_sync_iso' ? '2026-11-28T03:00:00Z' : null),
+    setMeta: async () => {},
+    getExpiringStock: async () => [],
+    listSubscribers: async () => [],
+    listApprovedUserIds: async () => new Set(),
     sendMessage: async (chatId, text) => {
       sentReminders.push({ chatId, text });
     },
+    sendDocument: async () => {},
+    sleep: async () => {},
   });
   assert.equal(staleResult.staleDays, 3);
   assert.equal(staleResult.notifiedAdmins, 2);
@@ -1169,9 +1203,15 @@ test('document upload RBAC, force caption, /undo command, and cron stale reminde
     config,
     now: () => new Date('2026-12-01T08:00:00Z'),
     getMeta: async (key) => (key === 'last_sync_iso' ? '2026-11-30T10:00:00Z' : null),
+    setMeta: async () => {},
+    getExpiringStock: async () => [],
+    listSubscribers: async () => [],
+    listApprovedUserIds: async () => new Set(),
     sendMessage: async (chatId, text) => {
       sentReminders.push({ chatId, text });
     },
+    sendDocument: async () => {},
+    sleep: async () => {},
   });
   assert.equal(freshResult.staleDays, null);
   assert.equal(freshResult.notifiedAdmins, 0);
@@ -1638,4 +1678,343 @@ test('manual search end-to-end flow: HTML parse_mode, short query, empty, single
   await bot.handleUpdate(makeCallbackUpdate(309, 5001, 'access:approve:6001'));
   assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
 });
+
+test('digest module builds groups, mobile format, HTML escaping, 4000-char boundary splits, and >60 CSV with BOM', async () => {
+  const { addDaysIso, buildDigestReport, parseSetDaysArg } = await import('./digest');
+
+  assert.equal(addDaysIso('2026-12-01', 90), '2027-03-01');
+  assert.equal(parseSetDaysArg('/setdays 45'), 45);
+  assert.equal(parseSetDaysArg('/setdays@pharmacy_bot 7'), 7);
+  assert.equal(parseSetDaysArg('/setdays 365'), 365);
+  assert.equal(parseSetDaysArg('/setdays 6'), null);
+  assert.equal(parseSetDaysArg('/setdays 366'), null);
+  assert.equal(parseSetDaysArg('/setdays abc'), null);
+  assert.equal(parseSetDaysArg('/setdays'), null);
+
+  // 1. Обычный отчёт: фильтрация null/<=0/>digestDays, 3 группы (пустые не выводятся), сортировка, старые данные
+  const report = buildDigestReport({
+    now: new Date('2026-12-01T03:00:00Z'), // 08:00 Asia/Almaty
+    digestDays: 90,
+    lastSyncFormatted: '27.11.2026 10:00',
+    lastSyncIso: '2026-11-27T05:00:00Z',
+    rows: [
+      { code: '1', nomenclature: 'Без срока', series: 'S0', expiry_date: null, quantity: 10 },
+      { code: '2', nomenclature: 'Нулевой остаток', series: 'S0', expiry_date: '2026-12-10', quantity: 0 },
+      { code: '3', nomenclature: 'Дальний срок', series: 'S0', expiry_date: '2027-05-01', quantity: 10 },
+      { code: '4', nomenclature: 'Натрия <хлорид> & B очень длинное название препарата которое нужно обрезать ровно до шестидесяти знаков', series: 'B4004, 15.11.26, ИНДИЯ, 19 800,00', expiry_date: '2026-11-15', quantity: 972 },
+      { code: '5', nomenclature: 'Аспирин кардио', series: 'A1, 15.11.26, ГЕРМАНИЯ, 500,00', expiry_date: '2026-11-15', quantity: 50 },
+      { code: '6', nomenclature: 'Цефтриаксон', series: 'C99 маркир., 15.01.27, КАЗАХСТАН, 1 200,00', expiry_date: '2027-01-15', quantity: 1200 },
+    ],
+  });
+
+  assert.deepEqual(report.counts, {
+    expired: 2,
+    urgent: 0,
+    upcoming: 1,
+    total: 3,
+  });
+  assert.equal(report.csvBuffer, null);
+  assert.equal(report.messages.length, 1);
+
+  const msg = report.messages[0];
+  assert.match(msg, /^⚠️ Данные не обновлялись с 27\.11\.2026/);
+  assert.match(msg, /📅 <b>Сроки годности на 01\.12\.2026<\/b>/);
+  assert.match(msg, /Просрочено: 2 · до 30 дн\.: 0 · 31–90 дн\.: 1/);
+  assert.match(msg, /Данные на: 27\.11\.2026 10:00/);
+  // Пустая группа «⚠️ До 30 дней» не выводится
+  assert.equal(msg.includes('⚠️ До 30 дней'), false);
+  assert.match(msg, /<b>❌ Просрочено<\/b>/);
+  assert.match(msg, /<b>🟡 31–90 дней<\/b>/);
+  // Внутри группы сортировка по дате, затем по названию (Аспирин перед Натрия)
+  const aspirinIdx = msg.indexOf('Аспирин кардио');
+  const sodiumIdx = msg.indexOf('Натрия &lt;хлорид&gt; &amp; B');
+  assert.ok(aspirinIdx > 0 && sodiumIdx > aspirinIdx);
+  // Формат просроченной позиции и очистка серии от цены и даты
+  assert.match(
+    msg,
+    /• Аспирин кардио\n  A1 · ГЕРМАНИЯ · 15\.11\.2026 \(просрочен\) · <b>50 шт\.<\/b>/,
+  );
+  assert.match(
+    msg,
+    /• Цефтриаксон\n  C99 маркир\. · КАЗАХСТАН · 15\.01\.2027 \(45 дн\.\) · <b>1 200 шт\.<\/b>/,
+  );
+  assert.equal(msg.includes('19 800,00'), false);
+
+  // 2. Разбивка длинного списка <= 60 позиций по лимиту ~4000 символов без разрыва позиции
+  const chunkRows = Array.from({ length: 45 }, (_, idx) => ({
+    code: `C${idx}`,
+    nomenclature: `Препарат длинного списка для проверки переноса №${String(idx + 1).padStart(2, '0')} раствор`,
+    series: `SER-${idx + 100}, 20.12.26, ШВЕЙЦАРИЯ, 25 000,00`,
+    expiry_date: '2026-12-20',
+    quantity: 100 + idx,
+  }));
+  const chunkedReport = buildDigestReport({
+    now: new Date('2026-12-01T03:00:00Z'),
+    digestDays: 90,
+    lastSyncFormatted: '01.12.2026 07:00',
+    lastSyncIso: '2026-12-01T02:00:00Z',
+    rows: chunkRows,
+  });
+  assert.equal(chunkedReport.csvBuffer, null);
+  assert.ok(chunkedReport.messages.length >= 2);
+  for (const part of chunkedReport.messages) {
+    assert.ok(part.length <= 4000);
+    // Каждая позиция целиком (вторая строка всегда следует за строкой с «• »)
+    const lines = part.split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].startsWith('• ')) {
+        assert.ok(lines[i + 1]?.startsWith('  '));
+      }
+    }
+  }
+
+  // 3. > 60 серий: в сообщении сводка и срочные группы, полный список в CSV (UTF-8 BOM, ';')
+  const manyRows = [
+    { code: 'E1', nomenclature: 'Просроченный препарат', series: 'S1, 01.11.26, РФ, 100,00', expiry_date: '2026-11-01', quantity: 5 },
+    { code: 'U1', nomenclature: 'Срочный препарат', series: 'S2, 10.12.26, РФ, 100,00', expiry_date: '2026-12-10', quantity: 7 },
+    ...Array.from({ length: 62 }, (_, idx) => ({
+      code: `P${idx}`,
+      nomenclature: `Плановый "препарат"; №${idx + 1}`,
+      series: `SP-${idx}, 10.02.27, ИНДИЯ, 500,00`,
+      expiry_date: '2027-02-10',
+      quantity: 20 + idx,
+    })),
+  ];
+  const csvModeReport = buildDigestReport({
+    now: new Date('2026-12-01T03:00:00Z'),
+    digestDays: 90,
+    lastSyncFormatted: '01.12.2026 07:00',
+    lastSyncIso: '2026-12-01T02:00:00Z',
+    rows: manyRows,
+  });
+  assert.equal(csvModeReport.counts.total, 64);
+  assert.ok(csvModeReport.csvBuffer);
+  assert.equal(csvModeReport.messages[0].includes('Плановый'), false);
+  assert.match(csvModeReport.messages[0], /Просроченный препарат/);
+  assert.match(csvModeReport.messages[0], /Срочный препарат/);
+
+  // Проверка UTF-8 BOM (EF BB BF), разделителя ';' и 7 колонок CSV
+  assert.equal(csvModeReport.csvBuffer[0], 0xef);
+  assert.equal(csvModeReport.csvBuffer[1], 0xbb);
+  assert.equal(csvModeReport.csvBuffer[2], 0xbf);
+  const csvText = csvModeReport.csvBuffer.subarray(3).toString('utf8');
+  const csvLines = csvText.trim().split(/\r?\n/);
+  assert.equal(csvLines[0], 'статус;название;код;серия;срок;дней;остаток');
+  assert.equal(csvLines.length, 65); // заголовок + 64 строки
+  assert.match(csvLines[1], /^Просрочено;Просроченный препарат;E1;S1 · РФ;01\.11\.2026;-30;5$/);
+});
+
+test('cron digest filters approved/admins, enforces digest_last_date, removes 403 subscribers, and notifies stale admins', async () => {
+  const config = makeTestConfig({ adminIds: [1001, 1002] });
+  const metaStore = new Map<string, string>([
+    ['last_sync_iso', '2026-11-28T02:00:00Z'],
+    ['last_sync', '28.11.2026 07:00'],
+    ['digest_days', '90'],
+  ]);
+  const subscribers = new Set<number>([1001, 5001, 5002, 5003, 5004]); // 1002 не подписан
+  const approvedIds = new Set<number>([5001, 5004]); // 5002=pending, 5003=blocked
+
+  const sentMessages: Array<{ chatId: number; text: string; parseMode?: string }> = [];
+  const pauses: number[] = [];
+
+  const firstRun = await runDigest({
+    config,
+    now: () => new Date('2026-12-01T03:00:00Z'), // 08:00 Asia/Almaty -> 2026-12-01
+    getMeta: async (key) => metaStore.get(key) ?? null,
+    setMeta: async (key, val) => {
+      metaStore.set(key, val);
+    },
+    getExpiringStock: async () => [
+      { code: '001', nomenclature: 'Тест препарат', series: 'S1', expiry_date: '2026-12-15', quantity: 10 },
+    ],
+    listSubscribers: async () => Array.from(subscribers),
+    listApprovedUserIds: async () => approvedIds,
+    unsubscribeUser: async (id) => {
+      subscribers.delete(id);
+    },
+    sleep: async (ms) => {
+      pauses.push(ms);
+    },
+    sendMessage: async (chatId, text, options) => {
+      if (chatId === 5004 && options?.parse_mode === 'HTML') {
+        const err = new Error('Forbidden: bot was blocked by the user') as Error & { error_code: number };
+        err.error_code = 403;
+        throw err;
+      }
+      sentMessages.push({ chatId, text, parseMode: options?.parse_mode });
+    },
+    sendDocument: async () => {},
+  });
+
+  // 1001 (подписанный админ) и 5001 (approved) получили дайджест; 5004 вернул 403 -> удалён; 5002 и 5003 -> пропущены
+  assert.equal(firstRun.alreadySent, false);
+  assert.equal(firstRun.отправлено, 2);
+  assert.equal(firstRun.ошибок, 1);
+  assert.equal(firstRun.пропущено, 2);
+  assert.equal(subscribers.has(5004), false);
+  assert.equal(metaStore.get('digest_last_date'), '2026-12-01');
+  assert.ok(pauses.length >= 1);
+
+  // Оба админа (1001 и 1002) получили отдельное напоминание об устаревших данных
+  assert.equal(firstRun.staleDays, 3);
+  assert.equal(firstRun.notifiedAdmins, 2);
+  const adminWarnings = sentMessages.filter(
+    (m) => !m.parseMode && m.text === 'Данные не обновлялись 3 дней, пришлите свежий файл',
+  );
+  assert.equal(adminWarnings.length, 2);
+
+  // Повторный запуск в тот же день по Алматы не отправляет ничего повторно
+  sentMessages.length = 0;
+  const secondRun = await runDigest({
+    config,
+    now: () => new Date('2026-12-01T10:00:00Z'),
+    getMeta: async (key) => metaStore.get(key) ?? null,
+    setMeta: async (key, val) => {
+      metaStore.set(key, val);
+    },
+    getExpiringStock: async () => [],
+    listSubscribers: async () => Array.from(subscribers),
+    listApprovedUserIds: async () => approvedIds,
+    unsubscribeUser: async () => {},
+    sleep: async () => {},
+    sendMessage: async (chatId, text) => {
+      sentMessages.push({ chatId, text });
+    },
+    sendDocument: async () => {},
+  });
+  assert.equal(secondRun.alreadySent, true);
+  assert.equal(secondRun.отправлено, 0);
+  assert.equal(sentMessages.length, 0);
+
+  // При > 60 позициях cron прикладывает CSV-файл каждому получателю один раз
+  const sentDocs: Array<{ chatId: number; filename?: string }> = [];
+  const csvRows = Array.from({ length: 61 }, (_, idx) => ({
+    code: `D${idx}`,
+    nomenclature: `Препарат ${idx}`,
+    series: `S-${idx}`,
+    expiry_date: '2026-12-20',
+    quantity: 3,
+  }));
+  const csvCron = await runDigest({
+    config,
+    now: () => new Date('2026-12-02T03:00:00Z'),
+    getMeta: async (key) => metaStore.get(key) ?? null,
+    setMeta: async (key, val) => {
+      metaStore.set(key, val);
+    },
+    getExpiringStock: async () => csvRows,
+    listSubscribers: async () => [5001],
+    listApprovedUserIds: async () => new Set([5001]),
+    unsubscribeUser: async () => {},
+    sleep: async () => {},
+    sendMessage: async () => {},
+    sendDocument: async (chatId, file) => {
+      sentDocs.push({ chatId, filename: file.filename });
+    },
+  });
+  assert.equal(csvCron.отправлено, 1);
+  assert.equal(sentDocs.length, 1);
+  assert.equal(sentDocs[0].chatId, 5001);
+  assert.equal(sentDocs[0].filename, 'expiring-2026-12-02.csv');
+});
+
+test('manual /expiring, /digest_test, and /setdays commands work with proper RBAC and validation', async () => {
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+
+  let savedDays = 90;
+  const digestLastDate = '2026-11-30';
+  let currentDigestLastDate = digestLastDate;
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      now: () => new Date('2026-12-01T03:00:00Z'),
+      digest: {
+        async getExpiringStockRows() {
+          return [
+            { code: 'A1', nomenclature: 'Тест Дайджест', series: 'S1', expiry_date: '2026-12-10', quantity: 5 },
+          ];
+        },
+        async getDigestDays() {
+          return savedDays;
+        },
+        async setDigestDays(days) {
+          savedDays = days;
+        },
+        async getLastSync() {
+          return '01.12.2026 07:00';
+        },
+        async getLastSyncIso() {
+          return '2026-12-01T02:00:00Z';
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // Одобренный пользователь может вызвать /expiring и кнопку «⏰ Скоро истекают»
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(400, 5001, '/expiring'));
+  assert.equal(calls.at(-1)?.payload.parse_mode, 'HTML');
+  assert.match(String(calls.at(-1)?.payload.text), /Тест Дайджест/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(401, 5001, KEYBOARD_BUTTONS.expiring));
+  assert.match(String(calls.at(-1)?.payload.text), /⚠️ До 30 дней/);
+
+  // Не-админ не может вызывать /digest_test и /setdays
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(402, 5001, '/digest_test'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(403, 5001, '/setdays 30'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
+  assert.equal(savedDays, 90);
+
+  // Админ /setdays: неверное значение -> подсказка, верное -> сохраняется
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(404, 1001, '/setdays 500'));
+  assert.match(String(calls.at(-1)?.payload.text), /от 7 до 365/);
+  assert.equal(savedDays, 90);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(405, 1001, '/setdays 45'));
+  assert.equal(savedDays, 45);
+  assert.match(String(calls.at(-1)?.payload.text), /45 дн\./);
+
+  // Админ /digest_test -> присылает отчёт только этому админу и не трогает digest_last_date
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(406, 1001, '/digest_test'));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].payload.chat_id, 1001);
+  assert.match(String(calls[0].payload.text), /31–45 дн\.: 0/);
+  assert.equal(currentDigestLastDate, '2026-11-30');
+});
+
 

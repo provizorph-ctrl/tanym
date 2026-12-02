@@ -1,116 +1,254 @@
 import type { ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Api } from 'grammy';
+import { Api, InputFile } from 'grammy';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../../lib/config';
-import { getMetaValue } from '../../lib/db';
+import {
+  getExpiringStockRows,
+  getMetaValue,
+  listApprovedUserIds,
+  listSubscribers,
+  setMetaValue,
+  unsubscribeUser,
+  type StockSeriesEntry,
+} from '../../lib/db';
+import {
+  addDaysIso,
+  buildDigestReport,
+  getStaleDays,
+  parseLastSyncTimestamp,
+} from '../../lib/digest';
+import { DEFAULT_DIGEST_DAYS, getAlmatyTodayIso } from '../../lib/stockSearch';
 
-const ONE_DAY_MS = 24 * 60 * 60 * 1000;
-const STALE_THRESHOLD_MS = 2 * ONE_DAY_MS;
+export { getStaleDays, parseLastSyncTimestamp };
+
+const DIGEST_LAST_DATE_META_KEY = 'digest_last_date';
+const SEND_PAUSE_MS = 50;
 
 export interface DigestDependencies {
   config?: AppConfig;
   getMeta?: (key: string) => Promise<string | null>;
-  sendMessage?: (chatId: number, text: string) => Promise<unknown>;
+  setMeta?: (key: string, value: string) => Promise<void>;
+  getExpiringStock?: (cutoffIsoDate: string) => Promise<StockSeriesEntry[]>;
+  listSubscribers?: () => Promise<number[]>;
+  listApprovedUserIds?: () => Promise<Set<number>>;
+  unsubscribeUser?: (telegramId: number) => Promise<void>;
+  sendMessage?: (
+    chatId: number,
+    text: string,
+    options?: { parse_mode?: 'HTML' },
+  ) => Promise<unknown>;
+  sendDocument?: (
+    chatId: number,
+    file: InputFile,
+  ) => Promise<unknown>;
+  sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
 }
 
 export interface DigestRunResult {
   ok: true;
+  alreadySent: boolean;
+  date: string;
   message: string;
+  отправлено: number;
+  ошибок: number;
+  пропущено: number;
   staleDays: number | null;
   notifiedAdmins: number;
 }
 
 /**
- * Разбирает время последнего обновления остатков из last_sync_iso (UTC)
- * либо из отформатированной строки last_sync (DD.MM.YYYY HH:mm, Asia/Almaty UTC+5).
+ * Определяет ошибку Telegram 403 (бот заблокирован пользователем или аккаунт удалён).
  */
-export function parseLastSyncTimestamp(
-  lastSyncIso: string | null,
-  lastSyncFormatted: string | null,
-): Date | null {
-  const iso = lastSyncIso?.trim();
-  if (iso) {
-    const parsedIso = Date.parse(iso);
-    if (!Number.isNaN(parsedIso)) {
-      return new Date(parsedIso);
+export function isTelegramBlockedError(error: unknown): boolean {
+  if (error && typeof error === 'object') {
+    const rec = error as Record<string, unknown>;
+    if (rec.error_code === 403 || rec.status === 403 || rec.statusCode === 403) {
+      return true;
     }
   }
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /\b403\b|Forbidden: bot was blocked|Forbidden: user is deactivated/i.test(
+    msg,
+  );
+}
 
-  const formatted = lastSyncFormatted?.trim();
-  if (formatted) {
-    const match = /^(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})$/.exec(formatted);
-    if (match) {
-      const [, dd, mm, yyyy, hh, min] = match;
-      const almatyIso = `${yyyy}-${mm}-${dd}T${hh}:${min}:00+05:00`;
-      const parsedFormatted = Date.parse(almatyIso);
-      if (!Number.isNaN(parsedFormatted)) {
-        return new Date(parsedFormatted);
-      }
-    }
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseDigestDaysMeta(raw: string | null): number {
+  if (!raw) {
+    return DEFAULT_DIGEST_DAYS;
   }
-
-  return null;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_DIGEST_DAYS;
+  }
+  return Math.floor(parsed);
 }
 
 /**
- * Возвращает количество полных дней простоя, если данные старше 2 суток, иначе null.
- */
-export function getStaleDays(
-  lastSyncDate: Date | null,
-  now: Date = new Date(),
-): number | null {
-  if (!lastSyncDate) {
-    return null;
-  }
-
-  const diffMs = now.getTime() - lastSyncDate.getTime();
-  if (diffMs <= STALE_THRESHOLD_MS) {
-    return null;
-  }
-
-  return Math.floor(diffMs / ONE_DAY_MS);
-}
-
-/**
- * Выполняет утреннюю задачу cron: проверяет актуальность данных (last_sync)
- * и при простое более 2 дней отправляет напоминание всем администраторам.
+ * Выполняет утреннюю рассылку по срокам годности:
+ * - проверяет защиту от повторов по meta.digest_last_date (Asia/Almaty);
+ * - один раз формирует отчёт (и CSV при > 60 позициях);
+ * - рассылает подписчикам (approved в bot_users или админы из ADMIN_IDS) с небольшой паузой;
+ * - удаляет из subscribers при ошибке 403 (бот заблокирован);
+ * - при устаревании last_sync > 2 дней отдельно уведомляет администраторов.
  */
 export async function runDigest(
   deps: DigestDependencies = {},
 ): Promise<DigestRunResult> {
   const config = deps.config ?? getConfig();
   const getMeta = deps.getMeta ?? ((key) => getMetaValue(key));
+  const setMeta = deps.setMeta ?? ((key, val) => setMetaValue(key, val));
+  const fetchExpiringStock =
+    deps.getExpiringStock ?? ((cutoff) => getExpiringStockRows(cutoff));
+  const fetchSubscribers = deps.listSubscribers ?? (() => listSubscribers());
+  const fetchApprovedIds =
+    deps.listApprovedUserIds ?? (() => listApprovedUserIds());
+  const removeSubscriber =
+    deps.unsubscribeUser ?? ((telegramId) => unsubscribeUser(telegramId));
+  const sleep = deps.sleep ?? defaultSleep;
   const now = deps.now ? deps.now() : new Date();
-  const send =
-    deps.sendMessage ??
-    (() => {
-      const api = new Api(config.botToken);
-      return (chatId: number, text: string) => api.sendMessage(chatId, text);
-    })();
+  const todayAlmatyIso = getAlmatyTodayIso(now);
+
+  let sendMessage = deps.sendMessage;
+  let sendDocument = deps.sendDocument;
+  if (!sendMessage || !sendDocument) {
+    const api = new Api(config.botToken);
+    if (!sendMessage) {
+      sendMessage = (chatId, text, options) =>
+        api.sendMessage(chatId, text, options);
+    }
+    if (!sendDocument) {
+      sendDocument = (chatId, file) => api.sendDocument(chatId, file);
+    }
+  }
+
+  // Защита от повторного запуска в тот же день по времени Алматы
+  try {
+    const lastDigestDate = await getMeta(DIGEST_LAST_DATE_META_KEY);
+    if (lastDigestDate?.trim() === todayAlmatyIso) {
+      return {
+        ok: true,
+        alreadySent: true,
+        date: todayAlmatyIso,
+        message: 'Рассылка за сегодня уже была выполнена',
+        отправлено: 0,
+        ошибок: 0,
+        пропущено: 0,
+        staleDays: null,
+        notifiedAdmins: 0,
+      };
+    }
+  } catch (error) {
+    console.error('Ошибка чтения digest_last_date из meta:', error);
+  }
 
   let lastSyncIso: string | null = null;
   let lastSyncFormatted: string | null = null;
+  let digestDays = DEFAULT_DIGEST_DAYS;
 
   try {
-    [lastSyncIso, lastSyncFormatted] = await Promise.all([
+    const [rawIso, rawFormatted, rawDays] = await Promise.all([
       getMeta('last_sync_iso'),
       getMeta('last_sync'),
+      getMeta('digest_days'),
     ]);
+    lastSyncIso = rawIso;
+    lastSyncFormatted = rawFormatted;
+    digestDays = parseDigestDaysMeta(rawDays);
   } catch (error) {
-    console.error('Ошибка чтения last_sync из meta при запуске cron:', error);
+    console.error('Ошибка чтения настроек meta при запуске рассылки:', error);
   }
 
-  const lastSyncDate = parseLastSyncTimestamp(lastSyncIso, lastSyncFormatted);
-  const staleDays = getStaleDays(lastSyncDate, now);
-  let notifiedAdmins = 0;
+  const cutoffIso = addDaysIso(todayAlmatyIso, digestDays);
 
-  if (staleDays !== null) {
-    const reminderText = `Данные не обновлялись ${staleDays} дней, пришлите свежий файл`;
+  const [stockRows, subscriberIds, approvedUserIds] = await Promise.all([
+    fetchExpiringStock(cutoffIso),
+    fetchSubscribers(),
+    fetchApprovedIds(),
+  ]);
+
+  // Отсеиваем неподтверждённых и заблокированных подписчиков (админы из ADMIN_IDS допущены всегда)
+  const uniqueSubscribers = Array.from(new Set(subscriberIds));
+  const eligibleRecipients: number[] = [];
+  let skipped = 0;
+
+  for (const subscriberId of uniqueSubscribers) {
+    if (
+      config.adminIdSet.has(subscriberId) ||
+      approvedUserIds.has(subscriberId)
+    ) {
+      eligibleRecipients.push(subscriberId);
+    } else {
+      skipped += 1;
+    }
+  }
+
+  // Готовим отчёт один раз на всю рассылку
+  const report = buildDigestReport({
+    rows: stockRows,
+    digestDays,
+    lastSyncFormatted,
+    lastSyncIso,
+    now,
+  });
+
+  let sent = 0;
+  let errors = 0;
+
+  for (let i = 0; i < eligibleRecipients.length; i += 1) {
+    const chatId = eligibleRecipients[i];
+    if (i > 0 && SEND_PAUSE_MS > 0) {
+      await sleep(SEND_PAUSE_MS);
+    }
+
+    try {
+      for (const messageText of report.messages) {
+        await sendMessage(chatId, messageText, { parse_mode: 'HTML' });
+      }
+      if (report.csvBuffer) {
+        const csvFile = new InputFile(report.csvBuffer, report.csvFilename);
+        await sendDocument(chatId, csvFile);
+      }
+      sent += 1;
+    } catch (error) {
+      errors += 1;
+      console.error(
+        `Ошибка отправки утренней рассылки пользователю ${chatId}:`,
+        error,
+      );
+      if (isTelegramBlockedError(error)) {
+        try {
+          await removeSubscriber(chatId);
+        } catch (unsubError) {
+          console.error(
+            `Не удалось удалить заблокировавшего бота подписчика ${chatId} из subscribers:`,
+            unsubError,
+          );
+        }
+      }
+    }
+  }
+
+  // Фиксируем дату рассылки, если рассылка прошла (или подписчиков нет), чтобы исключить дубли в этот день
+  if (eligibleRecipients.length === 0 || sent > 0) {
+    try {
+      await setMeta(DIGEST_LAST_DATE_META_KEY, todayAlmatyIso);
+    } catch (error) {
+      console.error('Не удалось сохранить digest_last_date в meta:', error);
+    }
+  }
+
+  let notifiedAdmins = 0;
+  if (report.staleDays !== null) {
+    const reminderText = `Данные не обновлялись ${report.staleDays} дней, пришлите свежий файл`;
     const outcomes = await Promise.allSettled(
       config.adminIds.map(async (adminId) => {
         try {
-          await send(adminId, reminderText);
+          await sendMessage(adminId, reminderText);
           return true;
         } catch (error) {
           console.error(
@@ -131,8 +269,13 @@ export async function runDigest(
 
   return {
     ok: true,
-    message: 'Утренняя проверка выполнена',
-    staleDays,
+    alreadySent: false,
+    date: todayAlmatyIso,
+    message: 'Утренняя рассылка выполнена',
+    отправлено: sent,
+    ошибок: errors,
+    пропущено: skipped,
+    staleDays: report.staleDays,
     notifiedAdmins,
   };
 }

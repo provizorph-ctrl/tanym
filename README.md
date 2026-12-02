@@ -4,12 +4,13 @@
 
 ## Структура проекта
 
-- `api/bot.ts` — webhook Telegram (`/api/bot`) с проверкой `X-Telegram-Bot-Api-Secret-Token` и приёмом файлов `.csv`/`.json` от администраторов
-- `api/cron/digest.ts` — утренняя рассылка (`/api/cron/digest`) с проверкой `CRON_SECRET` и напоминанием админам при устаревании данных > 2 дней
+- `api/bot.ts` — webhook Telegram (`/api/bot`) с проверкой `X-Telegram-Bot-Api-Secret-Token`, приёмом файлов `.csv`/`.json` от администраторов, ручным поиском и командами `/expiring`, `/digest_test`, `/setdays`
+- `api/cron/digest.ts` — утренняя рассылка (`/api/cron/digest`) с проверкой `CRON_SECRET`, защитой от повторов (`meta.digest_last_date`), автоудалением заблокировавших бота (403) и напоминанием админам при устаревании данных > 2 дней
 - `scripts/setup-bot.ts` — скрипт автонастройки бота при сборке на Vercel (`postbuild`)
 - `scripts/dev-server.ts` — единый HTTP-обработчик для Vercel и локального запуска
 - `lib/stockImport.ts` — разбор, определение кодировки (UTF-8/UTF-16/windows-1251), очистка и дедупликация остатков (CSV и JSON)
 - `lib/stockSearch.ts` — форматирование результатов поиска, пагинации, карточек препаратов и расчёт сроков годности (`Asia/Almaty`)
+- `lib/digest.ts` — формирование дайджеста сроков годности (группы просрочено / до 30 дней / 31–N дней, разбивка по 4000 символов и CSV при > 60 сериях)
 - `lib/config.ts` — загрузка и валидация переменных окружения
 - `lib/db.ts` — серверный клиент Supabase (`service_role`), запросы к `bot_users`, `meta`, `subscribers`, `user_state`, `stock` и вызовы RPC `replace_stock` / `undo_stock` / `search_items`
 - `lib/access.ts` — система доступа (заявки `pending`/`approved`/`blocked`, кнопки и команды админа, включая `/undo` и `/refresh`)
@@ -17,7 +18,7 @@
 - `lib/botProfile.ts` — тексты профиля, списки команд, справка и постоянная клавиатура
 - `lib/botSetup.ts` — общая логика настройки Telegram Bot API и кеширования `profile_hash`
 - `supabase/schema.sql` — SQL-схема таблиц (`stock`, `stock_backup`, `meta`, `subscribers`, `bot_users`, `user_state`), индексов, RLS и RPC-функций
-- `vercel.json` — лимит `maxDuration: 60` для `api/bot.ts` и расписание Cron (03:00 UTC ежедневно = 08:00 по времени Казахстана)
+- `vercel.json` — лимит `maxDuration: 60` для `api/bot.ts` и `api/cron/digest.ts` и расписание Cron (03:00 UTC ежедневно = 08:00 по времени Казахстана)
 - `.env.example` — шаблон переменных окружения
 
 ---
