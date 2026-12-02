@@ -7,7 +7,8 @@ import {
   buildHelpText,
   buildStartText,
   createMainKeyboard,
-  KEYBOARD_BUTTONS,
+  matchKeyboardButtonAction,
+  type KeyboardButtonAction,
 } from '../lib/botProfile';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
 import {
@@ -182,7 +183,10 @@ export function createBot(
   /**
    * Формирует и отправляет отчёт по истекающим срокам в чат инициатора запроса.
    */
-  async function replyWithExpiringDigest(ctx: Context): Promise<void> {
+  async function replyWithExpiringDigest(
+    ctx: Context,
+    options?: { withMainKeyboard?: boolean },
+  ): Promise<void> {
     const now = getNow();
     const [digestDays, lastSyncFormatted, lastSyncIso] = await Promise.all([
       digestStore.getDigestDays(),
@@ -201,13 +205,94 @@ export function createBot(
       now,
     });
 
-    for (const msg of report.messages) {
-      await ctx.reply(msg, { parse_mode: 'HTML' });
+    const mainKeyboard = options?.withMainKeyboard
+      ? createMainKeyboard()
+      : undefined;
+
+    for (let i = 0; i < report.messages.length; i += 1) {
+      const isLastTextMessage = i === report.messages.length - 1;
+      const attachKeyboardHere = Boolean(
+        mainKeyboard && isLastTextMessage && !report.csvBuffer,
+      );
+      await ctx.reply(report.messages[i], {
+        parse_mode: 'HTML',
+        ...(attachKeyboardHere ? { reply_markup: mainKeyboard } : {}),
+      });
     }
     if (report.csvBuffer) {
       await ctx.replyWithDocument(
         new InputFile(report.csvBuffer, report.csvFilename),
+        mainKeyboard ? { reply_markup: mainKeyboard } : undefined,
       );
+    }
+  }
+
+  /**
+   * Обрабатывает нажатия кнопок постоянной клавиатуры (актуальных и устаревших)
+   * и отправляет в ответ актуальную двухкнопочную клавиатуру для замены старой.
+   */
+  async function handleKeyboardButtonAction(
+    ctx: Context,
+    action: KeyboardButtonAction,
+  ): Promise<void> {
+    const mainKeyboard = createMainKeyboard();
+
+    switch (action) {
+      case 'search': {
+        await ctx.reply(
+          'Напишите название препарата, номер серии или код из 1С (минимум 2 символа).',
+          { reply_markup: mainKeyboard },
+        );
+        return;
+      }
+
+      case 'expiring': {
+        try {
+          await replyWithExpiringDigest(ctx, { withMainKeyboard: true });
+        } catch (error) {
+          console.error(
+            'Ошибка формирования отчёта по кнопке «Скоро истекают»:',
+            error,
+          );
+          await ctx.reply(
+            'Не удалось сформировать отчёт по срокам годности. Попробуйте позже.',
+            { reply_markup: mainKeyboard },
+          );
+        }
+        return;
+      }
+
+      case 'subscribe': {
+        if (!ctx.from) {
+          return;
+        }
+        try {
+          // Устаревшая кнопка «🔔 Подписка» переключает подписку и сообщает текущий статус
+          const isSubscribed = await subscriptions.toggleSubscriber(ctx.from.id);
+          const statusText = isSubscribed
+            ? 'Вы подписались на утреннюю рассылку препаратов с истекающим сроком годности.'
+            : 'Вы отписались от утренней рассылки.';
+          await ctx.reply(statusText, { reply_markup: mainKeyboard });
+        } catch (error) {
+          console.error(
+            'Ошибка переключения подписки по кнопке «Подписка»:',
+            error,
+          );
+          await ctx.reply(
+            'Не удалось изменить статус подписки. Попробуйте позже.',
+            { reply_markup: mainKeyboard },
+          );
+        }
+        return;
+      }
+
+      case 'help': {
+        const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
+        await ctx.reply(buildHelpText(isAdmin), {
+          reply_markup: mainKeyboard,
+        });
+        return;
+      }
     }
   }
 
@@ -338,23 +423,8 @@ export function createBot(
     }
   });
 
-  // Обработка кнопок постоянной клавиатуры (доступна только одобренным и админам)
-  bot.hears(KEYBOARD_BUTTONS.search, async (ctx: Context) => {
-    await ctx.reply(
-      'Напишите название препарата, номер серии или код из 1С (минимум 2 символа).',
-    );
-  });
-
-  bot.hears(KEYBOARD_BUTTONS.expiring, async (ctx: Context) => {
-    try {
-      await replyWithExpiringDigest(ctx);
-    } catch (error) {
-      console.error('Ошибка формирования отчёта по кнопке «Скоро истекают»:', error);
-      await ctx.reply(
-        'Не удалось сформировать отчёт по срокам годности. Попробуйте позже.',
-      );
-    }
-  });
+  // Кнопки постоянной клавиатуры обрабатываются ниже в message:text до логики поиска
+  // (через matchKeyboardButtonAction), включая устаревшие кнопки «🔔 Подписка» и «ℹ️ Помощь».
 
   // Загрузка остатков файлом (.csv или .json до 20 МБ) — только для администраторов
   bot.on('message:document', async (ctx: Context) => {
@@ -651,13 +721,21 @@ export function createBot(
     }
   });
 
-  // Ручной поиск: любое текстовое сообщение, кроме команд и кнопок клавиатуры
+  // Текстовые сообщения: сначала проверяем кнопки клавиатуры (актуальные и устаревшие), затем команды и поиск
   bot.on('message:text', async (ctx: Context) => {
     if (!ctx.from || !ctx.message?.text) {
       return;
     }
 
     const query = ctx.message.text.trim();
+
+    // Кнопки постоянной клавиатуры и сообщения «эмодзи + название кнопки» никогда не уходят в поиск
+    const buttonAction = matchKeyboardButtonAction(query);
+    if (buttonAction) {
+      await handleKeyboardButtonAction(ctx, buttonAction);
+      return;
+    }
+
     if (query.startsWith('/')) {
       await ctx.reply(
         'Неизвестная команда. Используйте /help для справки или отправьте запрос для поиска.',

@@ -62,12 +62,82 @@ export const ADMIN_COMMANDS: readonly BotCommand[] = [
 ];
 
 /**
- * Подписи кнопок постоянной клавиатуры.
+ * Подписи кнопок актуальной постоянной клавиатуры.
  */
 export const KEYBOARD_BUTTONS = {
   search: '🔍 Поиск',
   expiring: '⏰ Скоро истекают',
 } as const;
+
+/**
+ * Устаревшие подписи кнопок, которые могут оставаться в кеше Telegram у пользователей.
+ */
+export const LEGACY_KEYBOARD_BUTTONS = {
+  subscribe: '🔔 Подписка',
+  help: 'ℹ️ Помощь',
+} as const;
+
+/**
+ * Допустимые действия при нажатии кнопок постоянной клавиатуры.
+ */
+export type KeyboardButtonAction = 'search' | 'expiring' | 'subscribe' | 'help';
+
+const BUTTON_LABELS_TO_ACTION: Record<string, KeyboardButtonAction> = {
+  поиск: 'search',
+  'скоро истекают': 'expiring',
+  подписка: 'subscribe',
+  помощь: 'help',
+};
+
+// Ведущий эмодзи/пиктограмма (без ASCII-цифр) с возможными селекторами вариантов и ZWJ-цепочками
+const EMOJI_PREFIX_RE =
+  /^(?:[\u2139\u231A-\u23FF\u2600-\u27BF]|\p{Extended_Pictographic})(?:[\uFE0E\uFE0F\u200D\u{1F3FB}-\u{1F3FF}]|[\u2600-\u27BF]|\p{Extended_Pictographic})*/u;
+
+/**
+ * Определяет действие кнопки клавиатуры (актуальной или устаревшей) по тексту сообщения.
+ * Сообщения, начинающиеся с эмодзи и совпадающие с названиями кнопок,
+ * распознаются как нажатие кнопки и не должны попадать в поисковый запрос.
+ */
+export function matchKeyboardButtonAction(
+  text: string | undefined,
+): KeyboardButtonAction | null {
+  if (!text) {
+    return null;
+  }
+
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  // Быстрая проверка точного совпадения с актуальными и устаревшими кнопками
+  if (trimmed === KEYBOARD_BUTTONS.search) {
+    return 'search';
+  }
+  if (trimmed === KEYBOARD_BUTTONS.expiring) {
+    return 'expiring';
+  }
+  if (trimmed === LEGACY_KEYBOARD_BUTTONS.subscribe) {
+    return 'subscribe';
+  }
+  if (trimmed === LEGACY_KEYBOARD_BUTTONS.help) {
+    return 'help';
+  }
+
+  // Если сообщение начинается с эмодзи — проверяем совпадение оставшегося текста с названием кнопки
+  const emojiMatch = EMOJI_PREFIX_RE.exec(trimmed);
+  if (!emojiMatch) {
+    return null;
+  }
+
+  const label = trimmed
+    .slice(emojiMatch[0].length)
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+
+  return BUTTON_LABELS_TO_ACTION[label] ?? null;
+}
 
 /**
  * Создаёт постоянную reply-клавиатуру из одной строки (две кнопки) для одобренных пользователей.

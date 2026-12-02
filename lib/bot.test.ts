@@ -31,6 +31,8 @@ import {
   buildHelpText,
   createMainKeyboard,
   KEYBOARD_BUTTONS,
+  LEGACY_KEYBOARD_BUTTONS,
+  matchKeyboardButtonAction,
   USER_COMMANDS,
 } from './botProfile';
 import {
@@ -2016,5 +2018,178 @@ test('manual /expiring, /digest_test, and /setdays commands work with proper RBA
   assert.match(String(calls[0].payload.text), /31–45 дн\.: 0/);
   assert.equal(currentDigestLastDate, '2026-11-30');
 });
+
+test('legacy and current keyboard buttons are handled before search and return updated 2-button keyboard', async () => {
+  // 1. Проверка чистого распознавания matchKeyboardButtonAction
+  assert.equal(matchKeyboardButtonAction(KEYBOARD_BUTTONS.search), 'search');
+  assert.equal(matchKeyboardButtonAction(KEYBOARD_BUTTONS.expiring), 'expiring');
+  assert.equal(matchKeyboardButtonAction(LEGACY_KEYBOARD_BUTTONS.subscribe), 'subscribe');
+  assert.equal(matchKeyboardButtonAction(LEGACY_KEYBOARD_BUTTONS.help), 'help');
+  assert.equal(matchKeyboardButtonAction('\u2139 Помощь'), 'help');
+  assert.equal(matchKeyboardButtonAction('🔎  Поиск'), 'search');
+  assert.equal(matchKeyboardButtonAction('🛎 Подписка'), 'subscribe');
+  assert.equal(matchKeyboardButtonAction('⏳ Скоро истекают'), 'expiring');
+
+  // Обычные запросы (без эмодзи или эмодзи + препарат или цифровой код) не считаются кнопками
+  assert.equal(matchKeyboardButtonAction('Поиск'), null);
+  assert.equal(matchKeyboardButtonAction('Помощь'), null);
+  assert.equal(matchKeyboardButtonAction('00000048855'), null);
+  assert.equal(matchKeyboardButtonAction('🔍 Парацетамол'), null);
+
+  // 2. Интеграционная проверка в createBot: кнопки не попадают в searchStore и возвращают 2-кнопочную клавиатуру
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-05-01T00:00:00.000Z',
+  });
+
+  const subscribers = new Set<number>();
+  let searchCallCount = 0;
+  let saveStateCallCount = 0;
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      now: () => new Date('2026-12-01T03:00:00Z'),
+      subscriptions: {
+        async subscribeUser(id) {
+          subscribers.add(id);
+        },
+        async unsubscribeUser(id) {
+          subscribers.delete(id);
+        },
+        async toggleSubscriber(id) {
+          if (subscribers.has(id)) {
+            subscribers.delete(id);
+            return false;
+          }
+          subscribers.add(id);
+          return true;
+        },
+      },
+      search: {
+        async searchItems() {
+          searchCallCount += 1;
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardRows() {
+          return [];
+        },
+        async getUserState() {
+          return null;
+        },
+        async saveUserState() {
+          saveStateCallCount += 1;
+        },
+        async getLastSync() {
+          return '01.12.2026 07:00';
+        },
+        async getDigestDays() {
+          return 90;
+        },
+      },
+      digest: {
+        async getExpiringStockRows() {
+          return [];
+        },
+        async getDigestDays() {
+          return 90;
+        },
+        async setDigestDays() {},
+        async getLastSync() {
+          return '01.12.2026 07:00';
+        },
+        async getLastSyncIso() {
+          return '2026-12-01T02:00:00Z';
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  function assertUpdatedMainKeyboard(replyPayload: Record<string, unknown> | undefined) {
+    const markup = replyPayload?.reply_markup as
+      | {
+          keyboard?: Array<Array<string | { text: string }>>;
+          resize_keyboard?: boolean;
+          is_persistent?: boolean;
+        }
+      | undefined;
+    assert.ok(markup, 'В ответе должна присутствовать актуальная reply_markup');
+    assert.equal(markup.resize_keyboard, true);
+    assert.equal(markup.is_persistent, true);
+    const labels = (markup.keyboard ?? [])
+      .flat()
+      .map((btn) => (typeof btn === 'string' ? btn : btn.text));
+    assert.deepEqual(labels, [KEYBOARD_BUTTONS.search, KEYBOARD_BUTTONS.expiring]);
+  }
+
+  // Нажатие «🔔 Подписка» -> включает подписку и присылает новую клавиатуру (и повторно отключает)
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(500, 5001, '🔔 Подписка'));
+  assert.equal(subscribers.has(5001), true);
+  assert.match(String(calls.at(-1)?.payload.text), /подписались/i);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(501, 5001, '🔔 Подписка'));
+  assert.equal(subscribers.has(5001), false);
+  assert.match(String(calls.at(-1)?.payload.text), /отписались/i);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  // Нажатие «ℹ️ Помощь» (и вариант без variation selector) -> текст справки + новая клавиатура
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(502, 5001, 'ℹ️ Помощь'));
+  assert.match(String(calls.at(-1)?.payload.text), /Справка по работе с ботом/);
+  assert.equal(String(calls.at(-1)?.payload.text).includes('/refresh'), false);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(503, 1001, '\u2139 Помощь'));
+  assert.match(String(calls.at(-1)?.payload.text), /Команды администратора/);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  // Нажатие «🔍 Поиск» и «⏰ Скоро истекают» -> оба возвращают актуальную клавиатуру
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(504, 5001, '🔍 Поиск'));
+  assert.match(String(calls.at(-1)?.payload.text), /название препарата, номер серии или код/i);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(505, 5001, '⏰ Скоро истекают'));
+  assert.equal(calls.at(-1)?.payload.text, 'Сегодня нет препаратов с истекающим сроком');
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  // Вариант сообщения «эмодзи + название кнопки» тоже не попадает в поиск
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(506, 5001, '🔎 Поиск'));
+  assert.match(String(calls.at(-1)?.payload.text), /название препарата, номер серии или код/i);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+
+  assert.equal(searchCallCount, 0);
+  assert.equal(saveStateCallCount, 0);
+});
+
 
 
