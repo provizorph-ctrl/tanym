@@ -716,8 +716,8 @@ grant execute on function public.ogf_search_items(text, int, int) to service_rol
 drop function if exists public.ogf_consumption(int, text);
 
 create or replace function public.ogf_consumption(
-  days int default 30,
-  category text default null
+  p_days int default 30,
+  p_category text default null
 )
 returns table (
   code text,
@@ -746,7 +746,7 @@ as $$
 declare
   v_max_date_to date;
   v_cutoff date;
-  v_cat text := nullif(btrim(category), '');
+  v_cat text := nullif(btrim(p_category), '');
   v_latest_report_id bigint;
   v_report_days int := 0;
   v_period_from date;
@@ -762,8 +762,8 @@ begin
     return;
   end if;
 
-  if days is not null and days > 0 then
-    v_cutoff := v_max_date_to - (days - 1);
+  if p_days is not null and p_days > 0 then
+    v_cutoff := v_max_date_to - (p_days - 1);
   end if;
 
   if v_cat is not null and lower(v_cat) = 'все' then

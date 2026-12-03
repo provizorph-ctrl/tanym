@@ -1212,8 +1212,8 @@ export async function getOgfConsumption(
   while (true) {
     const { data, error } = await db
       .rpc('ogf_consumption', {
-        days: params.days,
-        category: params.category ?? null,
+        p_days: params.days,
+        p_category: params.category ?? null,
       })
       .range(offset, offset + batchSize - 1);
 
