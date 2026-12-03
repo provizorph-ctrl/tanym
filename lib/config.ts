@@ -12,6 +12,7 @@ export interface AppConfig {
   adminIdSet: ReadonlySet<number>;
   cronSecret: string;
   showPrices: boolean;
+  ogfWarehouseName: string;
 }
 
 const REQUIRED_ENV_KEYS = [
@@ -113,6 +114,8 @@ export function parseConfig(
   }
 
   const showPrices = env.SHOW_PRICES?.trim().toLowerCase() === 'true';
+  const ogfWarehouseName =
+    env.OGF_WAREHOUSE_NAME?.trim() || 'Отделение ОГФ';
 
   return {
     botToken,
@@ -123,6 +126,7 @@ export function parseConfig(
     adminIdSet: seen,
     cronSecret,
     showPrices,
+    ogfWarehouseName,
   };
 }
 

@@ -55,6 +55,7 @@ function makeTestConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     adminIdSet: new Set(adminIds),
     cronSecret: 'super-secret-cron',
     showPrices: false,
+    ogfWarehouseName: overrides.ogfWarehouseName ?? 'Отделение ОГФ',
     ...overrides,
   };
 }
@@ -81,6 +82,7 @@ class InMemoryAccessStore implements AccessStore {
       first_name: params.firstName,
       username: params.username,
       status: 'pending',
+      ogf_access: false,
       created_at: params.notifiedAt,
       decided_at: null,
       decided_by: null,
@@ -138,6 +140,7 @@ class InMemoryAccessStore implements AccessStore {
       first_name: null,
       username: null,
       status: params.status,
+      ogf_access: false,
       created_at: params.decidedAt,
       decided_at: params.decidedAt,
       decided_by: params.decidedBy,
@@ -145,6 +148,18 @@ class InMemoryAccessStore implements AccessStore {
     };
     this.users.set(params.telegramId, created);
     return created;
+  }
+
+  async setUserOgfAccess(params: {
+    telegramId: number;
+    ogfAccess: boolean;
+  }): Promise<BotUser | null> {
+    const existing = this.users.get(params.telegramId);
+    if (!existing) {
+      return null;
+    }
+    existing.ogf_access = params.ogfAccess;
+    return existing;
   }
 
   async listUsersByStatus(
@@ -296,6 +311,18 @@ test('parseConfig validates missing env vars and ADMIN_IDS', () => {
   assert.equal(cfg.supabaseUrl, 'https://example.supabase.co');
   assert.deepEqual(cfg.adminIds, [1001, 1002]);
   assert.equal(cfg.showPrices, true);
+  assert.equal(cfg.ogfWarehouseName, 'Отделение ОГФ');
+
+  const cfgCustomOgf = parseConfig({
+    BOT_TOKEN: 't',
+    TELEGRAM_WEBHOOK_SECRET: 's',
+    SUPABASE_URL: 'https://example.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'k',
+    ADMIN_IDS: '1001',
+    CRON_SECRET: 'c',
+    OGF_WAREHOUSE_NAME: 'Склад ОГФ 2',
+  });
+  assert.equal(cfgCustomOgf.ogfWarehouseName, 'Склад ОГФ 2');
 });
 
 test('pure helpers: timingSafeEqualStrings, shouldNotifyAdmins, parsers, escapeHtml', () => {
@@ -658,6 +685,8 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'unblock',
       'setdays',
       'digest_test',
+      'ogf_grant',
+      'ogf_revoke',
       'undo',
       'refresh',
     ],
@@ -673,8 +702,20 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
     KEYBOARD_BUTTONS.expiring,
   ]);
 
-  assert.equal(buildHelpText(false).includes('/refresh'), false);
+  const ogfKb = createMainKeyboard(true);
+  assert.equal(ogfKb.keyboard.length, 2);
+  const ogfLabels = ogfKb.keyboard.flat().map((btn) => (typeof btn === 'string' ? btn : btn.text));
+  assert.deepEqual(ogfLabels, [
+    KEYBOARD_BUTTONS.search,
+    KEYBOARD_BUTTONS.expiring,
+    KEYBOARD_BUTTONS.ogf,
+  ]);
+
+  assert.equal(buildHelpText(false, false).includes('/refresh'), false);
+  assert.equal(buildHelpText(false, false).includes(KEYBOARD_BUTTONS.ogf), false);
+  assert.equal(buildHelpText(false, true).includes(KEYBOARD_BUTTONS.ogf), true);
   assert.equal(buildHelpText(true).includes('/refresh'), true);
+  assert.equal(buildHelpText(true).includes('/ogf_grant'), true);
 });
 
 test('botSetup handles webhook, profile_hash caching, DB errors, and independent steps', async () => {
@@ -2128,7 +2169,10 @@ test('legacy and current keyboard buttons are handled before search and return u
     return { ok: true, result: { message_id: calls.length } } as never;
   });
 
-  function assertUpdatedMainKeyboard(replyPayload: Record<string, unknown> | undefined) {
+  function assertUpdatedMainKeyboard(
+    replyPayload: Record<string, unknown> | undefined,
+    includeOgf = false,
+  ) {
     const markup = replyPayload?.reply_markup as
       | {
           keyboard?: Array<Array<string | { text: string }>>;
@@ -2142,7 +2186,10 @@ test('legacy and current keyboard buttons are handled before search and return u
     const labels = (markup.keyboard ?? [])
       .flat()
       .map((btn) => (typeof btn === 'string' ? btn : btn.text));
-    assert.deepEqual(labels, [KEYBOARD_BUTTONS.search, KEYBOARD_BUTTONS.expiring]);
+    const expected = includeOgf
+      ? [KEYBOARD_BUTTONS.search, KEYBOARD_BUTTONS.expiring, KEYBOARD_BUTTONS.ogf]
+      : [KEYBOARD_BUTTONS.search, KEYBOARD_BUTTONS.expiring];
+    assert.deepEqual(labels, expected);
   }
 
   // Нажатие «🔔 Подписка» -> включает подписку и присылает новую клавиатуру (и повторно отключает)
@@ -2168,7 +2215,7 @@ test('legacy and current keyboard buttons are handled before search and return u
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(503, 1001, '\u2139 Помощь'));
   assert.match(String(calls.at(-1)?.payload.text), /Команды администратора/);
-  assertUpdatedMainKeyboard(calls.at(-1)?.payload);
+  assertUpdatedMainKeyboard(calls.at(-1)?.payload, true);
 
   // Нажатие «🔍 Поиск» и «⏰ Скоро истекают» -> оба возвращают актуальную клавиатуру
   calls.length = 0;
@@ -2190,6 +2237,616 @@ test('legacy and current keyboard buttons are handled before search and return u
   assert.equal(searchCallCount, 0);
   assert.equal(saveStateCallCount, 0);
 });
+
+test('ogfImport parses 1C Material Statement xlsx with merged cells, cleans categories, checks totals and balance', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const {
+    cleanOgfCategory,
+    formatOgfUploadReport,
+    OgfImportError,
+    parseOgfXlsxFile,
+  } = await import('./ogfImport');
+
+  assert.equal(
+    cleanOgfCategory('1311_Лексредства ГЗ (239/052/102)'),
+    'Лексредства ГЗ',
+  );
+  assert.equal(cleanOgfCategory('1312_Расходные материалы'), 'Расходные материалы');
+  assert.equal(cleanOgfCategory(''), null);
+
+  async function buildOgfWorkbookBuffer(options: {
+    periodText?: string;
+    warehouseFilter?: string;
+    badTotals?: boolean;
+    balanceMismatch?: boolean;
+    emptyItems?: boolean;
+  } = {}): Promise<Buffer> {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Лист1');
+
+    ws.getCell('A2').value =
+      options.periodText ?? 'Материальная ведомость  за 01.12.2026 - 03.12.2026';
+    ws.mergeCells('A2:S2');
+
+    ws.getCell('A4').value =
+      options.warehouseFilter ?? 'Склад Равно "Отделение ОГФ"';
+    ws.mergeCells('A4:S4');
+
+    // Строка 6: верхняя шапка с объединёнными ячейками
+    const headerRow = ws.getRow(6);
+    headerRow.getCell(2).value = 'Номенклатура';
+    headerRow.getCell(5).value = 'Счет учета';
+    headerRow.getCell(6).value = 'Код';
+    headerRow.getCell(7).value = 'Ед.изм.';
+    headerRow.getCell(9).value = 'Классификатор (МНН)';
+    headerRow.getCell(10).value = 'Учетная цена';
+    headerRow.getCell(11).value = 'Начальный остаток';
+    headerRow.getCell(12).value = 'Начальный остаток';
+    headerRow.getCell(13).value = 'Итого приход';
+    headerRow.getCell(14).value = 'Итого приход';
+    headerRow.getCell(15).value = 'Итого расход';
+    headerRow.getCell(16).value = 'Итого расход';
+    headerRow.getCell(17).value = 'Учетная цена';
+    headerRow.getCell(18).value = 'Конечный остаток';
+    headerRow.getCell(19).value = 'Конечный остаток';
+    ws.mergeCells('K6:L6');
+    ws.mergeCells('M6:N6');
+    ws.mergeCells('O6:P6');
+    ws.mergeCells('R6:S6');
+
+    // Строка 7: подзаголовки
+    const subRow = ws.getRow(7);
+    subRow.getCell(11).value = 'Количество';
+    subRow.getCell(12).value = 'Сумма';
+    subRow.getCell(13).value = 'Количество';
+    subRow.getCell(14).value = 'Сумма';
+    subRow.getCell(15).value = 'Количество';
+    subRow.getCell(16).value = 'Сумма';
+    subRow.getCell(18).value = 'Количество';
+    subRow.getCell(19).value = 'Сумма';
+
+    // Строка склада и строка категории
+    ws.getRow(8).getCell(2).value = 'Отделение ОГФ';
+    ws.getRow(9).getCell(2).value = '1311_Лексредства ГЗ (239/052/102)';
+
+    if (!options.emptyItems) {
+      const r1 = ws.getRow(10);
+      r1.getCell(2).value = 'Циклоспорин <Сандиммун> 100 мг';
+      r1.getCell(6).value = '000001001';
+      r1.getCell(7).value = 'табл';
+      r1.getCell(9).value = 'Циклоспорин';
+      r1.getCell(10).value = 500;
+      r1.getCell(11).value = '170,389';
+      r1.getCell(12).value = 85194.5;
+      r1.getCell(13).value = 0;
+      r1.getCell(14).value = 0;
+      r1.getCell(15).value = '26,5';
+      r1.getCell(16).value = 13250;
+      r1.getCell(17).value = 500;
+      r1.getCell(18).value = options.balanceMismatch ? 999 : '143,889';
+      r1.getCell(19).value = 71944.5;
+
+      ws.getRow(11).getCell(2).value = '1312_Расходные материалы (999)';
+
+      const r2 = ws.getRow(12);
+      r2.getCell(2).value = 'Шприц 5 мл';
+      r2.getCell(6).value = '000002002';
+      r2.getCell(7).value = 'шт';
+      r2.getCell(11).value = 100;
+      r2.getCell(12).value = 1000;
+      r2.getCell(13).value = 50;
+      r2.getCell(14).value = 500;
+      r2.getCell(15).value = 30;
+      r2.getCell(16).value = 300;
+      r2.getCell(17).value = 10;
+      r2.getCell(18).value = 120;
+      r2.getCell(19).value = 1200;
+
+      // Строка Итого
+      const tot = ws.getRow(13);
+      tot.getCell(1).value = 'Итого';
+      tot.getCell(11).value = 270.389;
+      tot.getCell(12).value = 86194.5;
+      tot.getCell(13).value = 50;
+      tot.getCell(14).value = 500;
+      tot.getCell(15).value = options.badTotals ? 999 : 56.5;
+      tot.getCell(16).value = 13550;
+      tot.getCell(18).value = 263.889;
+      tot.getCell(19).value = 73144.5;
+    }
+
+    const raw = await wb.xlsx.writeBuffer();
+    return Buffer.from(raw);
+  }
+
+  // 1. Успешный парсинг валидной ведомости с проверкой итогов, категорий и дробных количеств
+  const validBuf = await buildOgfWorkbookBuffer();
+  const parsed = await parseOgfXlsxFile(validBuf, 'Отделение ОГФ');
+  assert.equal(parsed.dateFrom, '2026-12-01');
+  assert.equal(parsed.dateTo, '2026-12-03');
+  assert.equal(parsed.warehouse, 'Отделение ОГФ');
+  assert.equal(parsed.itemsCount, 2);
+  assert.equal(parsed.withExpenseCount, 2);
+  assert.equal(parsed.withReceiptCount, 1);
+  assert.equal(parsed.fractionalCount, 1);
+  assert.equal(parsed.formulaMismatchCount, 0);
+  assert.equal(parsed.totalsCheck.totalRowFound, true);
+  assert.equal(parsed.totalsCheck.matched, true);
+  assert.equal(parsed.rows[0].category, 'Лексредства ГЗ');
+  assert.equal(parsed.rows[0].mnn, 'Циклоспорин');
+  assert.equal(parsed.rows[0].closing_qty, 143.889);
+  assert.equal(parsed.rows[1].category, 'Расходные материалы');
+
+  // Однодневный период тоже поддерживается
+  const singleDayBuf = await buildOgfWorkbookBuffer({
+    periodText: 'Материальная ведомость  за 03.12.2026 - 03.12.2026',
+  });
+  const singleParsed = await parseOgfXlsxFile(singleDayBuf, 'Отделение ОГФ');
+  assert.equal(singleParsed.dateFrom, '2026-12-03');
+  assert.equal(singleParsed.dateTo, '2026-12-03');
+
+  const reportStr = formatOgfUploadReport(parsed, { replaced: true });
+  assert.match(reportStr, /01\.12\.2026 – 03\.12\.2026/);
+  assert.match(reportStr, /Позиций: 2/);
+  assert.match(reportStr, /✅ сошлись/);
+  assert.match(reportStr, /Позиций с дробными количествами: 1/);
+
+  // 2. Расхождение формулы и итогов фиксируется корректно
+  const badBuf = await buildOgfWorkbookBuffer({
+    badTotals: true,
+    balanceMismatch: true,
+  });
+  const badParsed = await parseOgfXlsxFile(badBuf, 'Отделение ОГФ');
+  assert.equal(badParsed.formulaMismatchCount, 1);
+  assert.equal(badParsed.totalsCheck.matched, false);
+  assert.ok(badParsed.totalsCheck.mismatches.length >= 1);
+
+  // 3. Неверный склад или отсутствие позиций вызывают OgfImportError
+  const wrongWarehouseBuf = await buildOgfWorkbookBuffer({
+    warehouseFilter: 'Склад Равно "Основной склад"',
+  });
+  await assert.rejects(
+    () => parseOgfXlsxFile(wrongWarehouseBuf, 'Отделение ОГФ'),
+    (err: unknown) =>
+      err instanceof OgfImportError &&
+      err.message.includes('Основной склад'),
+  );
+
+  const emptyBuf = await buildOgfWorkbookBuffer({ emptyItems: true });
+  await assert.rejects(
+    () => parseOgfXlsxFile(emptyBuf, 'Отделение ОГФ'),
+    OgfImportError,
+  );
+});
+
+test('ogfSearch formats mobile 5-item list and card without prices or sums', async () => {
+  const {
+    countOgfPeriodDays,
+    formatOgfCardView,
+    formatOgfQuantity,
+    formatOgfSearchResultsView,
+  } = await import('./ogfSearch');
+
+  assert.equal(countOgfPeriodDays('2026-12-01', '2026-12-03'), 3);
+  assert.equal(countOgfPeriodDays('2026-12-03', '2026-12-03'), 1);
+  assert.equal(formatOgfQuantity(143.889), '143.889');
+  assert.equal(formatOgfQuantity(26.5), '26.5');
+  assert.equal(formatOgfQuantity(1200), '1 200');
+
+  const listView = formatOgfSearchResultsView({
+    query: 'цикл <тест> & 1',
+    page: 1,
+    totalCount: 7,
+    items: [
+      {
+        code: '0001001',
+        name: 'Циклоспорин <Сандиммун> & длинное наименование которое точно должно быть обрезано после шестидесяти символов',
+        unit: 'табл',
+        closing_qty: 143.889,
+        mnn: 'Циклоспорин',
+        is_fuzzy: false,
+        expense_qty: 26.4,
+        date_from: '2026-12-01',
+        date_to: '2026-12-03',
+      },
+      {
+        code: '0002002',
+        name: 'Шприц 5 мл',
+        unit: 'шт',
+        closing_qty: 1200,
+        mnn: null,
+        is_fuzzy: false,
+        expense_qty: 0,
+        date_from: '2026-12-01',
+        date_to: '2026-12-03',
+      },
+    ],
+  });
+
+  assert.match(listView.text, /^Найдено 7 \(ОГФ\) по запросу «цикл &lt;тест&gt; &amp; 1»/);
+  assert.match(listView.text, /📦 <b>143\.889 табл<\/b> · расход ≈ 8\.8\/день/);
+  assert.match(listView.text, /📦 <b>1 200 шт<\/b> · расход 0\/день/);
+  assert.deepEqual(
+    listView.replyMarkup.inline_keyboard[0].map((b) => ({
+      text: (b as { text: string }).text,
+      data: (b as { callback_data: string }).callback_data,
+    })),
+    [
+      { text: '1', data: 'ogfi:0001001' },
+      { text: '2', data: 'ogfi:0002002' },
+    ],
+  );
+  assert.deepEqual(
+    listView.replyMarkup.inline_keyboard[1].map((b) => (b as { callback_data: string }).callback_data),
+    ['noop', 'ogfp:2'],
+  );
+
+  const cardView = formatOgfCardView({
+    entry: {
+      code: '0001001',
+      name: 'Циклоспорин <Сандиммун>',
+      unit: 'табл',
+      category: 'Лексредства ГЗ',
+      mnn: 'Циклоспорин',
+      expense_qty: 26.4,
+      closing_qty: 143.889,
+      date_from: '2026-12-01',
+      date_to: '2026-12-03',
+    },
+    backToPage: 2,
+  });
+
+  assert.match(cardView.text, /^🏥 <b>Циклоспорин &lt;Сандиммун&gt;<\/b>/);
+  assert.match(cardView.text, /Код: <code>0001001<\/code>/);
+  assert.match(cardView.text, /МНН: Циклоспорин/);
+  assert.match(cardView.text, /Категория: Лексредства ГЗ/);
+  assert.match(cardView.text, /📦 Остаток: <b>143\.889 табл<\/b>/);
+  assert.match(cardView.text, /📉 Расход за период: <b>26\.4 табл<\/b> \(≈ 8\.8\/день\)/);
+  assert.match(cardView.text, /⏳ Запас: <b>≈ 16\.4 дн\.<\/b>/);
+  assert.match(cardView.text, /Данные на: 03\.12\.2026 \(период 01\.12\.2026–03\.12\.2026\)/);
+  assert.equal(cardView.text.includes('500'), false);
+  assert.equal(cardView.text.includes('71 944'), false);
+  assert.equal(
+    (cardView.replyMarkup?.inline_keyboard[0][0] as { callback_data: string }).callback_data,
+    'ogfp:2',
+  );
+});
+
+test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with force, menu, and isolated search mode', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+
+  const states = new Map<
+    number,
+    {
+      telegram_id: number;
+      last_query: string | null;
+      last_page: number;
+      search_mode: 'main' | 'ogf';
+      ogf_last_query: string | null;
+      ogf_last_page: number;
+      updated_at: string;
+    }
+  >();
+  states.set(5001, {
+    telegram_id: 5001,
+    last_query: 'аспирин',
+    last_page: 3,
+    search_mode: 'main',
+    ogf_last_query: null,
+    ogf_last_page: 1,
+    updated_at: '2026-12-01T00:00:00Z',
+  });
+
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Лист1');
+  ws.getCell('A2').value = 'Материальная ведомость  за 01.12.2026 - 03.12.2026';
+  ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  const h = ws.getRow(6);
+  h.getCell(2).value = 'Номенклатура';
+  h.getCell(6).value = 'Код';
+  h.getCell(7).value = 'Ед.изм.';
+  h.getCell(9).value = 'Классификатор (МНН)';
+  h.getCell(11).value = 'Начальный остаток';
+  h.getCell(13).value = 'Итого приход';
+  h.getCell(15).value = 'Итого расход';
+  h.getCell(18).value = 'Конечный остаток';
+  const sh = ws.getRow(7);
+  sh.getCell(11).value = 'Количество';
+  sh.getCell(12).value = 'Сумма';
+  sh.getCell(13).value = 'Количество';
+  sh.getCell(14).value = 'Сумма';
+  sh.getCell(15).value = 'Количество';
+  sh.getCell(16).value = 'Сумма';
+  sh.getCell(18).value = 'Количество';
+  sh.getCell(19).value = 'Сумма';
+  ws.getRow(8).getCell(2).value = '1311_Лексредства ГЗ (100)';
+  const d1 = ws.getRow(9);
+  d1.getCell(2).value = 'Сандиммун Неорал 100 мг';
+  d1.getCell(6).value = 'OGF001';
+  d1.getCell(7).value = 'табл';
+  d1.getCell(9).value = 'Циклоспорин';
+  d1.getCell(10).value = 1500;
+  d1.getCell(11).value = 170.389;
+  d1.getCell(12).value = 255583.5;
+  d1.getCell(13).value = 0;
+  d1.getCell(14).value = 0;
+  d1.getCell(15).value = 26.5;
+  d1.getCell(16).value = 39750;
+  d1.getCell(17).value = 1500;
+  d1.getCell(18).value = 143.889;
+  d1.getCell(19).value = 215833.5;
+  const xlsxBuffer = Buffer.from(await wb.xlsx.writeBuffer());
+
+  let overlapOnce = true;
+  let lastSaveForce: boolean | undefined;
+  let mainSearchQueries: string[] = [];
+
+  const ogfItems = Array.from({ length: 7 }, (_, i) => ({
+    code: `OGF00${i + 1}`,
+    name: i === 0 ? 'Сандиммун Неорал 100 мг' : `Препарат ОГФ №${i + 1}`,
+    unit: 'табл',
+    closing_qty: 100 + i,
+    mnn: 'Циклоспорин',
+    is_fuzzy: false,
+    expense_qty: 15,
+    date_from: '2026-12-01',
+    date_to: '2026-12-03',
+  }));
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      downloadDocument: async () => xlsxBuffer,
+      search: {
+        async searchItems({ query }) {
+          mainSearchQueries.push(query);
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardRows() {
+          return [];
+        },
+        async getUserState(id) {
+          return states.get(id) ?? null;
+        },
+        async saveUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId) ?? {
+            telegram_id: telegramId,
+            last_query: null,
+            last_page: 1,
+            search_mode: 'main' as const,
+            ogf_last_query: null,
+            ogf_last_page: 1,
+            updated_at: '2026-12-01T00:00:00Z',
+          };
+          cur.last_query = lastQuery;
+          cur.last_page = lastPage ?? 1;
+          states.set(telegramId, cur);
+        },
+        async getLastSync() {
+          return '03.12.2026 08:00';
+        },
+        async getDigestDays() {
+          return 90;
+        },
+      },
+      ogf: {
+        async saveReport(params) {
+          lastSaveForce = params.force;
+          if (overlapOnce && !params.force) {
+            throw new Error(
+              'Ошибка ogf_save_report: OVERLAPPING_PERIOD: Период отчёта пересекается с уже загруженными (02.12.2026–04.12.2026). Отправьте файл с подписью force, чтобы сохранить.',
+            );
+          }
+          return {
+            report_id: 1,
+            items_count: params.rows.length,
+            replaced: false,
+            overlapped_periods: params.force ? '02.12.2026–04.12.2026' : '',
+          };
+        },
+        async searchItems({ query, limit = 5, offset = 0 }) {
+          if (query === 'один') {
+            return { items: [ogfItems[0]], totalCount: 1, isFuzzy: false };
+          }
+          return {
+            items: ogfItems.slice(offset, offset + limit),
+            totalCount: ogfItems.length,
+            isFuzzy: false,
+          };
+        },
+        async getCardEntry(code) {
+          return {
+            code,
+            name: 'Сандиммун Неорал 100 мг',
+            unit: 'табл',
+            category: 'Лексредства ГЗ',
+            mnn: 'Циклоспорин',
+            expense_qty: 26.5,
+            closing_qty: 143.889,
+            date_from: '2026-12-01',
+            date_to: '2026-12-03',
+          };
+        },
+        async setSearchMode({ telegramId, mode }) {
+          const cur = states.get(telegramId)!;
+          cur.search_mode = mode;
+        },
+        async saveOgfUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId)!;
+          cur.ogf_last_query = lastQuery;
+          cur.ogf_last_page = lastPage ?? 1;
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  function extractKeyboardLabels(payload: Record<string, unknown> | undefined): string[] {
+    const markup = payload?.reply_markup as
+      | { keyboard?: Array<Array<string | { text: string }>> }
+      | undefined;
+    return (markup?.keyboard ?? [])
+      .flat()
+      .map((btn) => (typeof btn === 'string' ? btn : btn.text));
+  }
+
+  // 1. Пользователь 5001 без доступа к ОГФ не видит кнопку «🏥 ОГФ» и не может открыть раздел или нажать callback
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(700, 5001, '/start'));
+  assert.deepEqual(extractKeyboardLabels(calls.at(-1)?.payload), [
+    KEYBOARD_BUTTONS.search,
+    KEYBOARD_BUTTONS.expiring,
+  ]);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(701, 5001, KEYBOARD_BUTTONS.ogf));
+  assert.match(String(calls.at(-1)?.payload.text), /нет доступа к модулю ОГФ/i);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(702, 5001, 'ogf:menu:search'));
+  assert.match(String(calls.at(-1)?.payload.text), /нет доступа к разделу ОГФ/i);
+
+  // 2. Админ выдаёт доступ командой /ogf_grant 5001 -> появляется кнопка «🏥 ОГФ» на клавиатуре и в /help
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(703, 1001, '/ogf_grant 5001'));
+  assert.match(String(calls.at(-1)?.payload.text), /выдан пользователю 5001/i);
+  assert.equal((await store.getBotUser(5001))?.ogf_access, true);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(704, 5001, '/start'));
+  assert.deepEqual(extractKeyboardLabels(calls.at(-1)?.payload), [
+    KEYBOARD_BUTTONS.search,
+    KEYBOARD_BUTTONS.expiring,
+    KEYBOARD_BUTTONS.ogf,
+  ]);
+
+  // 3. Загрузка .xlsx: не-админ отклонён; админ при пересечении периодов получает предупреждение, с caption "force" — отчёт
+  function makeXlsxUpdate(updateId: number, userId: number, caption?: string) {
+    return {
+      update_id: updateId,
+      message: {
+        message_id: updateId,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: userId, type: 'private' as const, first_name: 'User' },
+        from: { id: userId, is_bot: false, first_name: 'User' },
+        caption,
+        document: {
+          file_id: `xlsx_${updateId}`,
+          file_unique_id: `uxlsx_${updateId}`,
+          file_name: 'mat_ved_ogf.xlsx',
+          mime_type:
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          file_size: xlsxBuffer.length,
+        },
+      },
+    };
+  }
+
+  calls.length = 0;
+  await bot.handleUpdate(makeXlsxUpdate(705, 5001));
+  assert.equal(calls.at(-1)?.payload.text, 'Нет прав на загрузку данных');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeXlsxUpdate(706, 1001));
+  assert.equal(lastSaveForce, false);
+  assert.match(String(calls.at(-1)?.payload.text), /пересекается/i);
+  assert.match(String(calls.at(-1)?.payload.text), /force/i);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeXlsxUpdate(707, 1001, 'force'));
+  assert.equal(lastSaveForce, true);
+  assert.match(String(calls.at(-1)?.payload.text), /Отчёт ОГФ успешно загружен/);
+  assert.match(String(calls.at(-1)?.payload.text), /02\.12\.2026–04\.12\.2026/);
+
+  // 4. Меню «🏥 ОГФ» -> заглушки и вход в режим поиска ОГФ (без порчи last_query/last_page основного поиска!)
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(708, 5001, KEYBOARD_BUTTONS.ogf));
+  const ogfMenuPayload = calls.at(-1)?.payload;
+  assert.match(String(ogfMenuPayload?.text), /Склад ОГФ/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(709, 5001, 'ogf:menu:top'));
+  assert.equal(calls.at(-1)?.payload.text, 'Раздел в разработке.');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(710, 5001, 'ogf:menu:stats'));
+  assert.equal(calls.at(-1)?.payload.text, 'Раздел в разработке.');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(711, 5001, 'ogf:menu:search'));
+  assert.equal(states.get(5001)?.search_mode, 'ogf');
+  assert.equal(states.get(5001)?.last_query, 'аспирин');
+  assert.equal(states.get(5001)?.last_page, 3);
+
+  // 5. Поиск в режиме ОГФ: единственная точная позиция -> сразу карточка, много -> 5 позиций на стр. и пагинация ogfp:2 -> ogfi:
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(712, 5001, 'один'));
+  assert.equal(calls.at(-1)?.payload.parse_mode, 'HTML');
+  assert.match(String(calls.at(-1)?.payload.text), /^🏥 <b>Сандиммун Неорал 100 мг<\/b>/);
+  assert.equal(String(calls.at(-1)?.payload.text).includes('215 833'), false);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(713, 5001, 'циклоспорин'));
+  assert.match(String(calls.at(-1)?.payload.text), /Найдено 7 \(ОГФ\)/);
+  assert.equal(states.get(5001)?.ogf_last_query, 'циклоспорин');
+  assert.equal(states.get(5001)?.last_query, 'аспирин'); // основной поиск не затронут
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(714, 5001, 'ogfp:2'));
+  assert.equal(states.get(5001)?.ogf_last_page, 2);
+  const ogfPage2 = calls.find((c) => c.method === 'editMessageText')?.payload;
+  assert.match(String(ogfPage2?.text), /Найдено 7 \(ОГФ\)/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(715, 5001, 'ogfi:OGF006'));
+  const ogfCardEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
+  assert.match(String(ogfCardEdit?.text), /⏳ Запас: <b>≈/);
+  const backBtn = (
+    ogfCardEdit?.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }
+  ).inline_keyboard[0][0];
+  assert.equal(backBtn.callback_data, 'ogfp:2');
+
+  // 6. Нажатие «🔍 Поиск» переключает search_mode обратно на 'main', и следующий запрос уходит в основной поиск
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(716, 5001, KEYBOARD_BUTTONS.search));
+  assert.equal(states.get(5001)?.search_mode, 'main');
+
+  await bot.handleUpdate(makeMessageUpdate(717, 5001, 'парацетамол'));
+  assert.deepEqual(mainSearchQueries, ['парацетамол']);
+
+  // 7. Отзыв доступа /ogf_revoke 5001
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(718, 1001, '/ogf_revoke 5001'));
+  assert.equal((await store.getBotUser(5001))?.ogf_access, false);
+  assert.match(String(calls.at(-1)?.payload.text), /отозван/i);
+});
+
 
 
 

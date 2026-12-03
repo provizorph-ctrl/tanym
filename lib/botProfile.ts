@@ -1,4 +1,4 @@
-import { Keyboard } from 'grammy';
+import { InlineKeyboard, Keyboard } from 'grammy';
 import type { BotCommand } from 'grammy/types';
 
 /**
@@ -49,6 +49,8 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'unblock', description: 'Разблокировать пользователя по ID' },
   { command: 'setdays', description: 'Порог сроков годности (7–365 дн.)' },
   { command: 'digest_test', description: 'Тест утренней рассылки для админа' },
+  { command: 'ogf_grant', description: 'Выдать доступ к ОГФ по ID' },
+  { command: 'ogf_revoke', description: 'Отозвать доступ к ОГФ по ID' },
   { command: 'undo', description: 'Откатить остатки к резервной копии' },
   { command: 'refresh', description: 'Обновить оформление и команды бота' },
 ];
@@ -67,6 +69,7 @@ export const ADMIN_COMMANDS: readonly BotCommand[] = [
 export const KEYBOARD_BUTTONS = {
   search: '🔍 Поиск',
   expiring: '⏰ Скоро истекают',
+  ogf: '🏥 ОГФ',
 } as const;
 
 /**
@@ -80,13 +83,19 @@ export const LEGACY_KEYBOARD_BUTTONS = {
 /**
  * Допустимые действия при нажатии кнопок постоянной клавиатуры.
  */
-export type KeyboardButtonAction = 'search' | 'expiring' | 'subscribe' | 'help';
+export type KeyboardButtonAction =
+  | 'search'
+  | 'expiring'
+  | 'subscribe'
+  | 'help'
+  | 'ogf';
 
 const BUTTON_LABELS_TO_ACTION: Record<string, KeyboardButtonAction> = {
   поиск: 'search',
   'скоро истекают': 'expiring',
   подписка: 'subscribe',
   помощь: 'help',
+  огф: 'ogf',
 };
 
 // Ведущий эмодзи/пиктограмма (без ASCII-цифр) с возможными селекторами вариантов и ZWJ-цепочками
@@ -117,6 +126,9 @@ export function matchKeyboardButtonAction(
   if (trimmed === KEYBOARD_BUTTONS.expiring) {
     return 'expiring';
   }
+  if (trimmed === KEYBOARD_BUTTONS.ogf) {
+    return 'ogf';
+  }
   if (trimmed === LEGACY_KEYBOARD_BUTTONS.subscribe) {
     return 'subscribe';
   }
@@ -140,14 +152,30 @@ export function matchKeyboardButtonAction(
 }
 
 /**
- * Создаёт постоянную reply-клавиатуру из одной строки (две кнопки) для одобренных пользователей.
+ * Создаёт постоянную reply-клавиатуру для одобренных пользователей.
+ * Кнопка «🏥 ОГФ» показывается только при наличии доступа к модулю ОГФ.
  */
-export function createMainKeyboard(): Keyboard {
-  return new Keyboard()
+export function createMainKeyboard(includeOgf = false): Keyboard {
+  const kb = new Keyboard()
     .text(KEYBOARD_BUTTONS.search)
-    .text(KEYBOARD_BUTTONS.expiring)
-    .resized()
-    .persistent();
+    .text(KEYBOARD_BUTTONS.expiring);
+
+  if (includeOgf) {
+    kb.row().text(KEYBOARD_BUTTONS.ogf);
+  }
+
+  return kb.resized().persistent();
+}
+
+/**
+ * Создаёт инлайн-меню раздела «🏥 ОГФ».
+ */
+export function createOgfMenuInlineKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('🔍 Остаток ОГФ', 'ogf:menu:search')
+    .row()
+    .text('📈 Топ расходов', 'ogf:menu:top')
+    .text('📊 Статистика', 'ogf:menu:stats');
 }
 
 /**
@@ -168,8 +196,9 @@ export function buildStartText(): string {
 
 /**
  * Текст справки для команды /help.
+ * Раздел ОГФ показывается только пользователям с доступом к ОГФ и администраторам.
  */
-export function buildHelpText(isAdmin: boolean): string {
+export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string {
   const lines = [
     'Справка по работе с ботом «Аптека ОДБ»',
     '',
@@ -188,6 +217,10 @@ export function buildHelpText(isAdmin: boolean): string {
     '• Проверка работы — /ping.',
   ];
 
+  if (hasOgfAccess) {
+    lines.push('• Склад ОГФ — кнопка «🏥 ОГФ» (остатки, расход и карточка позиций).');
+  }
+
   if (isAdmin) {
     lines.push(
       '',
@@ -196,11 +229,14 @@ export function buildHelpText(isAdmin: boolean): string {
       '• /users — список одобренных пользователей',
       '• /block ID — заблокировать пользователя по Telegram ID',
       '• /unblock ID — разблокировать и одобрить пользователя по Telegram ID',
+      '• /ogf_grant ID — выдать доступ к модулю ОГФ',
+      '• /ogf_revoke ID — отозвать доступ к модулю ОГФ',
       '• /setdays N — задать порог сроков годности (от 7 до 365 дней)',
       '• /digest_test — отправить тестовый отчёт рассылки только себе',
       '• /undo — откатить остатки к резервной копии (повторно — вернуть обратно)',
       '• /refresh — принудительно обновить описание, команды и логотип бота',
-      '• Загрузка остатков — отправьте боту файл .csv или .json (до 20 МБ; подпись force для принудительной замены)',
+      '• Загрузка остатков — файл .csv или .json (до 20 МБ; подпись force для принудительной замены)',
+      '• Загрузка ведомости ОГФ — файл .xlsx из 1С (до 20 МБ; подпись force при пересечении периодов)',
     );
   }
 

@@ -12,6 +12,7 @@ import {
   getBotUser,
   listUsersByStatus,
   setUserDecision,
+  setUserOgfAccess,
   undoStock,
   updateLastAdminNotifiedAt,
   upsertUserStatus,
@@ -51,6 +52,10 @@ export interface AccessStore {
     decidedBy: number;
     decidedAt: string;
   }): Promise<BotUser>;
+  setUserOgfAccess?(params: {
+    telegramId: number;
+    ogfAccess: boolean;
+  }): Promise<BotUser | null>;
   listUsersByStatus(status: BotUserStatus, limit?: number): Promise<BotUser[]>;
 }
 
@@ -74,8 +79,25 @@ const defaultStore: AccessStore = {
   updateLastAdminNotifiedAt: (params) => updateLastAdminNotifiedAt(params),
   setUserDecision: (params) => setUserDecision(params),
   upsertUserStatus: (params) => upsertUserStatus(params),
+  setUserOgfAccess: (params) => setUserOgfAccess(params),
   listUsersByStatus: (status, limit) => listUsersByStatus(status, limit),
 };
+
+/**
+ * Проверяет, имеет ли пользователь доступ к модулю ОГФ
+ * (администраторы всегда, остальные — только при status === 'approved' и ogf_access === true).
+ */
+export async function hasOgfAccess(
+  telegramId: number,
+  config: AppConfig,
+  store: Pick<AccessStore, 'getBotUser'>,
+): Promise<boolean> {
+  if (config.adminIdSet.has(telegramId)) {
+    return true;
+  }
+  const user = await store.getBotUser(telegramId);
+  return Boolean(user && user.status === 'approved' && user.ogf_access);
+}
 
 /**
  * Экранирует спецсимволы для безопасного вывода в режиме parse_mode: 'HTML'.
@@ -336,6 +358,22 @@ export function registerAccessControl(
         return;
       }
       if (existing?.status === 'approved') {
+        // Инлайн-кнопки модуля ОГФ доступны только пользователям с ogf_access = true
+        if (
+          callbackData.startsWith('ogf:') ||
+          callbackData.startsWith('ogfp:') ||
+          callbackData.startsWith('ogfi:')
+        ) {
+          if (!existing.ogf_access) {
+            await ctx
+              .answerCallbackQuery({
+                text: 'У вас нет доступа к разделу ОГФ.',
+                show_alert: true,
+              })
+              .catch(() => {});
+            return;
+          }
+        }
         await next();
         return;
       }
@@ -652,6 +690,82 @@ export function registerAccessControl(
       ]);
       await ctx.reply(`Не удалось выполнить откат остатков.\n\n${safeDetail}`);
     }
+  });
+
+  bot.command('ogf_grant', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const targetId = parseCommandTargetId(ctx.message?.text);
+    if (!targetId) {
+      await ctx.reply('Укажите корректный Telegram ID. Пример: /ogf_grant 123456789');
+      return;
+    }
+
+    if (config.adminIdSet.has(targetId)) {
+      await ctx.reply('Администратор из ADMIN_IDS уже имеет доступ к модулю ОГФ.');
+      return;
+    }
+
+    const targetUser = await store.getBotUser(targetId);
+    if (!targetUser) {
+      await ctx.reply(
+        `Пользователь ${targetId} не найден. Сначала он должен запустить бота (/start).`,
+      );
+      return;
+    }
+
+    if (targetUser.status === 'blocked') {
+      await ctx.reply(
+        `Пользователь ${targetId} заблокирован. Сначала разблокируйте его командой /unblock ${targetId}.`,
+      );
+      return;
+    }
+
+    if (targetUser.status !== 'approved') {
+      await ctx.reply(
+        `Пользователь ${targetId} ещё не одобрен. Сначала одобрите заявку на доступ.`,
+      );
+      return;
+    }
+
+    const updated = store.setUserOgfAccess
+      ? await store.setUserOgfAccess({ telegramId: targetId, ogfAccess: true })
+      : await setUserOgfAccess({ telegramId: targetId, ogfAccess: true });
+    void updated;
+
+    await ctx.reply(`Доступ к модулю ОГФ выдан пользователю ${targetId}.`);
+  });
+
+  bot.command('ogf_revoke', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const targetId = parseCommandTargetId(ctx.message?.text);
+    if (!targetId) {
+      await ctx.reply('Укажите корректный Telegram ID. Пример: /ogf_revoke 123456789');
+      return;
+    }
+
+    if (config.adminIdSet.has(targetId)) {
+      await ctx.reply('Нельзя отозвать доступ к ОГФ у администратора из ADMIN_IDS.');
+      return;
+    }
+
+    const updated = store.setUserOgfAccess
+      ? await store.setUserOgfAccess({ telegramId: targetId, ogfAccess: false })
+      : await setUserOgfAccess({ telegramId: targetId, ogfAccess: false });
+
+    if (!updated) {
+      await ctx.reply(`Пользователь ${targetId} не найден в базе.`);
+      return;
+    }
+
+    await ctx.reply(`Доступ к модулю ОГФ у пользователя ${targetId} отозван.`);
   });
 
   bot.command('refresh', async (ctx) => {

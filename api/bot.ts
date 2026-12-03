@@ -2,32 +2,45 @@ import type { ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { Bot, InputFile, type Context } from 'grammy';
 import type { Update } from 'grammy/types';
-import { registerAccessControl, type AccessDependencies } from '../lib/access';
+import {
+  hasOgfAccess,
+  registerAccessControl,
+  type AccessDependencies,
+} from '../lib/access';
 import {
   buildHelpText,
   buildStartText,
   createMainKeyboard,
+  createOgfMenuInlineKeyboard,
   matchKeyboardButtonAction,
   type KeyboardButtonAction,
 } from '../lib/botProfile';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
 import {
   formatSafeDbErrorForAdmin,
+  getBotUser,
   getDigestDays,
   getExpiringStockRows,
   getMetaValue,
+  getOgfCardEntry,
   getStockCardRows,
   getUserState,
   replaceStock,
+  saveOgfReport,
+  saveOgfUserState,
   saveUserState,
+  searchOgfItems,
   searchStockItems,
   setMetaValue,
+  setUserSearchMode,
   subscribeUser,
   toggleSubscriber,
   unsubscribeUser,
   type ReplaceStockResult,
+  type SaveOgfReportResult,
   type SearchItemsPage,
   type StockSeriesEntry,
+  type UserSearchMode,
   type UserSearchState,
 } from '../lib/db';
 import {
@@ -37,6 +50,19 @@ import {
   DIGEST_MIN_DAYS,
   parseSetDaysArg,
 } from '../lib/digest';
+import {
+  formatOgfUploadReport,
+  OgfImportError,
+  parseOgfXlsxFile,
+  type OgfLedgerRowInput,
+} from '../lib/ogfImport';
+import {
+  formatOgfCardView,
+  formatOgfSearchResultsView,
+  OGF_SEARCH_PAGE_SIZE,
+  type OgfCardEntry,
+  type OgfSearchItemsPage,
+} from '../lib/ogfSearch';
 import {
   formatStockUploadReport,
   parseStockFile,
@@ -87,10 +113,37 @@ export interface DigestBotStore {
   getLastSyncIso(): Promise<string | null>;
 }
 
+export interface OgfBotStore {
+  saveReport(params: {
+    dateFrom: string;
+    dateTo: string;
+    warehouse: string;
+    uploadedBy: number;
+    rows: OgfLedgerRowInput[];
+    force?: boolean;
+  }): Promise<SaveOgfReportResult>;
+  searchItems(params: {
+    query: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<OgfSearchItemsPage>;
+  getCardEntry(code: string): Promise<OgfCardEntry | null>;
+  setSearchMode(params: {
+    telegramId: number;
+    mode: UserSearchMode;
+  }): Promise<void>;
+  saveOgfUserState(params: {
+    telegramId: number;
+    lastQuery: string;
+    lastPage?: number;
+  }): Promise<void>;
+}
+
 export interface BotDependencies {
   subscriptions?: SubscriptionStore;
   search?: SearchStore;
   digest?: DigestBotStore;
+  ogf?: OgfBotStore;
   now?: () => Date;
   replaceStock?: (params: {
     rows: StockRowInput[];
@@ -121,6 +174,14 @@ const defaultDigestStore: DigestBotStore = {
   setDigestDays: (days) => setMetaValue('digest_days', String(days)),
   getLastSync: () => getMetaValue('last_sync'),
   getLastSyncIso: () => getMetaValue('last_sync_iso'),
+};
+
+const defaultOgfStore: OgfBotStore = {
+  saveReport: (params) => saveOgfReport(params),
+  searchItems: (params) => searchOgfItems(params),
+  getCardEntry: (code) => getOgfCardEntry(code),
+  setSearchMode: (params) => setUserSearchMode(params),
+  saveOgfUserState: (params) => saveOgfUserState(params),
 };
 
 /**
@@ -174,11 +235,33 @@ export function createBot(
   const subscriptions = botDeps?.subscriptions ?? defaultSubscriptionStore;
   const searchStore = botDeps?.search ?? defaultSearchStore;
   const digestStore = botDeps?.digest ?? defaultDigestStore;
+  const ogfStore = botDeps?.ogf ?? defaultOgfStore;
   const getNow = botDeps?.now ?? (() => new Date());
   const saveStock = botDeps?.replaceStock ?? ((params) => replaceStock(params));
   const fetchDocument =
     botDeps?.downloadDocument ??
     ((ctx, fileId) => downloadTelegramDocument(ctx, fileId, config.botToken));
+
+  /**
+   * Проверяет, доступен ли пользователю модуль ОГФ (админы всегда, остальные при ogf_access = true).
+   */
+  async function checkUserOgfAccess(ctx: Context): Promise<boolean> {
+    if (!ctx.from) {
+      return false;
+    }
+    const userStore = accessDeps?.store ?? {
+      getBotUser: (telegramId: number) => getBotUser(telegramId),
+    };
+    return hasOgfAccess(ctx.from.id, config, userStore);
+  }
+
+  /**
+   * Возвращает актуальную reply-клавиатуру для текущего пользователя (с «🏥 ОГФ» или без неё).
+   */
+  async function getMainKeyboardForCtx(ctx: Context) {
+    const canUseOgf = await checkUserOgfAccess(ctx);
+    return createMainKeyboard(canUseOgf);
+  }
 
   /**
    * Формирует и отправляет отчёт по истекающим срокам в чат инициатора запроса.
@@ -206,7 +289,7 @@ export function createBot(
     });
 
     const mainKeyboard = options?.withMainKeyboard
-      ? createMainKeyboard()
+      ? await getMainKeyboardForCtx(ctx)
       : undefined;
 
     for (let i = 0; i < report.messages.length; i += 1) {
@@ -229,16 +312,30 @@ export function createBot(
 
   /**
    * Обрабатывает нажатия кнопок постоянной клавиатуры (актуальных и устаревших)
-   * и отправляет в ответ актуальную двухкнопочную клавиатуру для замены старой.
+   * и отправляет в ответ актуальную клавиатуру с учётом прав доступа пользователя.
    */
   async function handleKeyboardButtonAction(
     ctx: Context,
     action: KeyboardButtonAction,
   ): Promise<void> {
-    const mainKeyboard = createMainKeyboard();
+    const canUseOgf = await checkUserOgfAccess(ctx);
+    const mainKeyboard = createMainKeyboard(canUseOgf);
 
     switch (action) {
       case 'search': {
+        if (ctx.from) {
+          // Возвращаем режим в основной поиск, если пользователь ранее искал в ОГФ
+          const currentState = await searchStore
+            .getUserState(ctx.from.id)
+            .catch(() => null);
+          if (currentState?.search_mode === 'ogf') {
+            await ogfStore
+              .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
+              .catch((err) => {
+                console.error('Ошибка переключения search_mode на main:', err);
+              });
+          }
+        }
         await ctx.reply(
           'Напишите название препарата, номер серии или код из 1С (минимум 2 символа).',
           { reply_markup: mainKeyboard },
@@ -259,6 +356,23 @@ export function createBot(
             { reply_markup: mainKeyboard },
           );
         }
+        return;
+      }
+
+      case 'ogf': {
+        if (!canUseOgf) {
+          await ctx.reply('У вас нет доступа к модулю ОГФ.', {
+            reply_markup: mainKeyboard,
+          });
+          return;
+        }
+        await ctx.reply(
+          '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:',
+          {
+            parse_mode: 'HTML',
+            reply_markup: createOgfMenuInlineKeyboard(),
+          },
+        );
         return;
       }
 
@@ -288,7 +402,7 @@ export function createBot(
 
       case 'help': {
         const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
-        await ctx.reply(buildHelpText(isAdmin), {
+        await ctx.reply(buildHelpText(isAdmin, canUseOgf), {
           reply_markup: mainKeyboard,
         });
         return;
@@ -325,7 +439,7 @@ export function createBot(
     }
   });
 
-  // Подключаем систему контроля доступа и админские команды (/users, /pending, /block, /unblock, /refresh)
+  // Подключаем систему контроля доступа и админские команды
   registerAccessControl(bot, {
     getConfig: () => config,
     ...accessDeps,
@@ -333,16 +447,18 @@ export function createBot(
 
   // Команда /start для одобренных пользователей и администраторов
   bot.command('start', async (ctx: Context) => {
+    const keyboard = await getMainKeyboardForCtx(ctx);
     await ctx.reply(buildStartText(), {
-      reply_markup: createMainKeyboard(),
+      reply_markup: keyboard,
     });
   });
 
-  // Команда /help со справкой (для администраторов дополнительно показываем админ-команды)
+  // Команда /help со справкой (для администраторов и пользователей с ОГФ показываем соответствующие разделы)
   bot.command('help', async (ctx: Context) => {
     const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
-    await ctx.reply(buildHelpText(isAdmin), {
-      reply_markup: createMainKeyboard(),
+    const canUseOgf = await checkUserOgfAccess(ctx);
+    await ctx.reply(buildHelpText(isAdmin, canUseOgf), {
+      reply_markup: createMainKeyboard(canUseOgf),
     });
   });
 
@@ -426,7 +542,7 @@ export function createBot(
   // Кнопки постоянной клавиатуры обрабатываются ниже в message:text до логики поиска
   // (через matchKeyboardButtonAction), включая устаревшие кнопки «🔔 Подписка» и «ℹ️ Помощь».
 
-  // Загрузка остатков файлом (.csv или .json до 20 МБ) — только для администраторов
+  // Загрузка остатков файлом (.csv/.json — основной склад, .xlsx — ведомость ОГФ) — только для администраторов
   bot.on('message:document', async (ctx: Context) => {
     if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
       await ctx.reply('Нет прав на загрузку данных');
@@ -440,11 +556,12 @@ export function createBot(
 
     const fileName = doc.file_name ?? '';
     const lowerName = fileName.trim().toLowerCase();
-    const isSupportedExt =
+    const isOgfXlsx = lowerName.endsWith('.xlsx');
+    const isMainStockExt =
       lowerName.endsWith('.csv') || lowerName.endsWith('.json');
-    if (!isSupportedExt) {
+    if (!isOgfXlsx && !isMainStockExt) {
       await ctx.reply(
-        'Загрузка отклонена: поддерживаются только файлы с расширением .csv или .json.\nСтарые данные остаются без изменений.',
+        'Загрузка отклонена: поддерживаются файлы .csv, .json (основной склад) или .xlsx (ведомость ОГФ).\nСтарые данные остаются без изменений.',
       );
       return;
     }
@@ -476,6 +593,63 @@ export function createBot(
       return;
     }
 
+    // Ветка 1: Загрузка «Материальной ведомости» ОГФ (.xlsx)
+    if (isOgfXlsx) {
+      let ogfReport;
+      try {
+        ogfReport = await parseOgfXlsxFile(fileBuffer, config.ogfWarehouseName);
+      } catch (error) {
+        if (error instanceof OgfImportError) {
+          await ctx.reply(
+            `Загрузка ОГФ отклонена: ${error.message}\nСуществующие отчёты остаются без изменений.`,
+          );
+          return;
+        }
+        console.error('Непредвиденная ошибка разбора .xlsx отчёта ОГФ:', error);
+        await ctx.reply(
+          'Не удалось обработать Excel-файл ОГФ. Проверьте формат файла.\nСуществующие отчёты остаются без изменений.',
+        );
+        return;
+      }
+
+      try {
+        const dbResult = await ogfStore.saveReport({
+          dateFrom: ogfReport.dateFrom,
+          dateTo: ogfReport.dateTo,
+          warehouse: ogfReport.warehouse,
+          uploadedBy: ctx.from.id,
+          rows: ogfReport.rows,
+          force,
+        });
+        await ctx.reply(formatOgfUploadReport(ogfReport, dbResult));
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (/OVERLAPPING_PERIOD/i.test(msg)) {
+          const detailMatch = /OVERLAPPING_PERIOD:\s*([^|]+)/i.exec(msg);
+          const detail = detailMatch
+            ? detailMatch[1].trim()
+            : 'Период пересекается с уже загруженным отчётом ОГФ. Чтобы сохранить, отправьте файл с подписью force.';
+          await ctx.reply(
+            `Загрузка ОГФ отклонена: ${detail}\nСуществующие отчёты остаются без изменений.`,
+          );
+          return;
+        }
+
+        console.error('Ошибка записи отчёта ОГФ в Supabase (ogf_save_report):', error);
+        const safeDetail = formatSafeDbErrorForAdmin(error, [
+          config.botToken,
+          config.supabaseServiceRoleKey,
+          config.telegramWebhookSecret,
+          config.cronSecret,
+        ]);
+        await ctx.reply(
+          `Произошла ошибка при сохранении отчёта ОГФ в базу данных. Существующие отчёты остаются без изменений.\n\n${safeDetail}`,
+        );
+      }
+      return;
+    }
+
+    // Ветка 2: Загрузка остатков основного склада (.csv / .json)
     let report;
     try {
       report = parseStockFile(fileBuffer, fileName, doc.mime_type);
@@ -721,6 +895,226 @@ export function createBot(
     }
   });
 
+  // Инлайн-кнопки меню ОГФ: «🔍 Остаток ОГФ», «📈 Топ расходов», «📊 Статистика»
+  bot.callbackQuery(/^ogf:menu:(search|top|stats)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const section = ctx.match[1];
+    if (section === 'top' || section === 'stats') {
+      await ctx.answerCallbackQuery().catch(() => {});
+      await ctx.reply('Раздел в разработке.');
+      return;
+    }
+
+    try {
+      await ogfStore.setSearchMode({ telegramId: ctx.from.id, mode: 'ogf' });
+      await ctx.answerCallbackQuery().catch(() => {});
+      await ctx.reply(
+        '🔍 <b>Поиск по остатку склада ОГФ</b>\nНапишите название препарата, МНН или код (минимум 2 символа).\n\nДля возврата к основному поиску по аптеке нажмите «🔍 Поиск».',
+        { parse_mode: 'HTML' },
+      );
+    } catch (error) {
+      console.error('Ошибка включения режима поиска ОГФ:', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось включить поиск ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Листание страниц результатов поиска ОГФ: ogfp:<номер страницы>
+  bot.callbackQuery(/^ogfp:(\d+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const requestedPage = Number(ctx.match[1]);
+    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+      await ctx
+        .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
+        .catch(() => {});
+      return;
+    }
+
+    try {
+      const userState = await searchStore.getUserState(ctx.from.id);
+      const savedQuery = userState?.ogf_last_query?.trim();
+      if (!savedQuery) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'История поиска ОГФ не найдена. Введите новый запрос.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      let actualPage = requestedPage;
+      let pageData = await ogfStore.searchItems({
+        query: savedQuery,
+        limit: OGF_SEARCH_PAGE_SIZE,
+        offset: (actualPage - 1) * OGF_SEARCH_PAGE_SIZE,
+      });
+
+      if (pageData.totalCount === 0) {
+        await ogfStore.saveOgfUserState({
+          telegramId: ctx.from.id,
+          lastQuery: savedQuery,
+          lastPage: 1,
+        });
+        const emptyText = `На складе ОГФ ничего не найдено по запросу «${savedQuery}».`;
+        await ctx.editMessageText(emptyText).catch(async () => {
+          await ctx.reply(emptyText);
+        });
+        await ctx.answerCallbackQuery().catch(() => {});
+        return;
+      }
+
+      const totalPages = Math.max(
+        1,
+        Math.ceil(pageData.totalCount / OGF_SEARCH_PAGE_SIZE),
+      );
+      if (actualPage > totalPages) {
+        actualPage = totalPages;
+        pageData = await ogfStore.searchItems({
+          query: savedQuery,
+          limit: OGF_SEARCH_PAGE_SIZE,
+          offset: (actualPage - 1) * OGF_SEARCH_PAGE_SIZE,
+        });
+      }
+
+      await ogfStore.saveOgfUserState({
+        telegramId: ctx.from.id,
+        lastQuery: savedQuery,
+        lastPage: actualPage,
+      });
+
+      const view = formatOgfSearchResultsView({
+        query: savedQuery,
+        items: pageData.items,
+        page: actualPage,
+        totalCount: pageData.totalCount,
+        isFuzzy: pageData.isFuzzy,
+      });
+
+      try {
+        await ctx.editMessageText(view.text, {
+          reply_markup: view.replyMarkup,
+          parse_mode: 'HTML',
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(view.text, {
+            reply_markup: view.replyMarkup,
+            parse_mode: 'HTML',
+          });
+        }
+      }
+
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка пагинации поиска ОГФ (callback ogfp:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Произошла ошибка при загрузке результатов ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Открытие карточки позиции ОГФ по коду: ogfi:<code>
+  bot.callbackQuery(/^ogfi:(.+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const code = ctx.match[1];
+    try {
+      const [entry, userState] = await Promise.all([
+        ogfStore.getCardEntry(code),
+        searchStore.getUserState(ctx.from.id),
+      ]);
+
+      if (!entry) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Позиция ОГФ не найдена или остаток по ней равен 0.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const backToPage =
+        userState?.ogf_last_page && userState.ogf_last_page >= 1
+          ? userState.ogf_last_page
+          : 1;
+
+      const card = formatOgfCardView({
+        entry,
+        backToPage,
+      });
+
+      try {
+        await ctx.editMessageText(card.text, {
+          reply_markup: card.replyMarkup,
+          parse_mode: 'HTML',
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(card.text, {
+            reply_markup: card.replyMarkup,
+            parse_mode: 'HTML',
+          });
+        }
+      }
+
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка открытия карточки ОГФ (callback ogfi:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось загрузить карточку ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
   // Текстовые сообщения: сначала проверяем кнопки клавиатуры (актуальные и устаревшие), затем команды и поиск
   bot.on('message:text', async (ctx: Context) => {
     if (!ctx.from || !ctx.message?.text) {
@@ -747,6 +1141,85 @@ export function createBot(
       await ctx.reply(
         'Запрос слишком короткий. Введите минимум 2 символа: название препарата, номер серии или код.',
       );
+      return;
+    }
+
+    // Проверяем активный режим поиска (основной склад или склад ОГФ)
+    const currentState = await searchStore
+      .getUserState(ctx.from.id)
+      .catch(() => null);
+
+    if (currentState?.search_mode === 'ogf') {
+      const canUseOgf = await checkUserOgfAccess(ctx);
+      if (!canUseOgf) {
+        await ogfStore
+          .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
+          .catch(() => {});
+        await ctx.reply(
+          'Доступ к разделу ОГФ отозван. Переключаю на обычный поиск.',
+          { reply_markup: createMainKeyboard(false) },
+        );
+        return;
+      }
+
+      try {
+        await ogfStore.saveOgfUserState({
+          telegramId: ctx.from.id,
+          lastQuery: query,
+          lastPage: 1,
+        });
+
+        const pageData = await ogfStore.searchItems({
+          query,
+          limit: OGF_SEARCH_PAGE_SIZE,
+          offset: 0,
+        });
+
+        if (pageData.totalCount === 0 || pageData.items.length === 0) {
+          await ctx.reply(
+            `На складе ОГФ ничего не найдено по запросу «${query}». Попробуйте часть названия, МНН или код.`,
+          );
+          return;
+        }
+
+        if (!pageData.isFuzzy && pageData.totalCount === 1 && pageData.items.length === 1) {
+          const entry = await ogfStore.getCardEntry(pageData.items[0].code);
+          if (!entry) {
+            await ctx.reply(
+              `На складе ОГФ ничего не найдено по запросу «${query}». Попробуйте часть названия, МНН или код.`,
+            );
+            return;
+          }
+
+          const card = formatOgfCardView({
+            entry,
+            backToPage: null,
+          });
+          await ctx.reply(card.text, {
+            reply_markup: card.replyMarkup,
+            parse_mode: 'HTML',
+          });
+          return;
+        }
+
+        const view = formatOgfSearchResultsView({
+          query,
+          items: pageData.items,
+          page: 1,
+          totalCount: pageData.totalCount,
+          isFuzzy: pageData.isFuzzy,
+        });
+
+        await ctx.reply(view.text, {
+          reply_markup: view.replyMarkup,
+          parse_mode: 'HTML',
+        });
+      } catch (error) {
+        console.error('Ошибка поиска по остаткам ОГФ в Supabase:', error);
+        await ctx.reply(
+          'Произошла ошибка при поиске в базе данных ОГФ. Попробуйте позже.',
+        );
+      }
       return;
     }
 

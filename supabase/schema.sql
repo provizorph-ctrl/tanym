@@ -57,21 +57,31 @@ create table if not exists bot_users (
   first_name text,
   username text,
   status text not null check (status in ('pending', 'approved', 'blocked')),
+  ogf_access boolean not null default false,
   created_at timestamptz not null default now(),
   decided_at timestamptz,
   decided_by bigint,
   last_admin_notified_at timestamptz
 );
 
--- Таблица состояния последнего поискового запроса пользователя
+-- Миграция для существующих таблиц bot_users без колонки ogf_access
+alter table bot_users add column if not exists ogf_access boolean not null default false;
+
+-- Таблица состояния последнего поискового запроса пользователя (основного и ОГФ раздельно)
 create table if not exists user_state (
   telegram_id bigint primary key,
   last_query text,
   last_page integer not null default 1,
+  search_mode text not null default 'main',
+  ogf_last_query text,
+  ogf_last_page integer not null default 1,
   updated_at timestamptz not null default now()
 );
 
 alter table user_state add column if not exists last_page integer not null default 1;
+alter table user_state add column if not exists search_mode text not null default 'main';
+alter table user_state add column if not exists ogf_last_query text;
+alter table user_state add column if not exists ogf_last_page integer not null default 1;
 
 -- Включаем Row Level Security (RLS) на всех таблицах без публичных политик.
 -- Доступ с сервера осуществляется только через service_role ключ, который обходит RLS.
@@ -374,6 +384,325 @@ grant execute on function public.undo_stock(bigint) to service_role;
 
 revoke all on function public.search_items(text, int, int) from public, anon, authenticated;
 grant execute on function public.search_items(text, int, int) to service_role;
+
+-- ============================================================================
+-- Модуль ОГФ (этап 1): отчёты «Материальная ведомость» и поиск по остаткам ОГФ
+-- ============================================================================
+
+-- Загруженные отчёты ОГФ по периодам
+create table if not exists ogf_reports (
+  id bigserial primary key,
+  date_from date not null,
+  date_to date not null,
+  warehouse text not null,
+  uploaded_by bigint,
+  uploaded_at timestamptz not null default now(),
+  items_count int not null default 0,
+  unique(date_from, date_to)
+);
+
+create index if not exists idx_ogf_reports_date_to
+  on ogf_reports (date_to desc, date_from desc, uploaded_at desc, id desc);
+
+-- Детальные позиции отчётов ОГФ (остаток, приход, расход)
+create table if not exists ogf_ledger (
+  report_id bigint not null references ogf_reports(id) on delete cascade,
+  code text not null,
+  name text not null,
+  unit text not null,
+  category text,
+  mnn text,
+  price numeric,
+  opening_qty numeric not null default 0,
+  opening_sum numeric not null default 0,
+  receipt_qty numeric not null default 0,
+  receipt_sum numeric not null default 0,
+  expense_qty numeric not null default 0,
+  expense_sum numeric not null default 0,
+  closing_qty numeric not null default 0,
+  closing_sum numeric not null default 0,
+  primary key(report_id, code)
+);
+
+create index if not exists idx_ogf_ledger_code
+  on ogf_ledger (code);
+
+create index if not exists idx_ogf_ledger_name_norm_trgm
+  on ogf_ledger using gin (public.norm_text(name) gin_trgm_ops);
+
+create index if not exists idx_ogf_ledger_mnn_norm_trgm
+  on ogf_ledger using gin (public.norm_text(mnn) gin_trgm_ops);
+
+-- Включаем RLS на таблицах ОГФ без публичных политик (доступ только через service_role)
+alter table ogf_reports enable row level security;
+alter table ogf_ledger enable row level security;
+
+revoke all on public.ogf_reports from public, anon, authenticated;
+revoke all on public.ogf_ledger from public, anon, authenticated;
+
+-- Текущие остатки ОГФ по последнему отчёту (по максимальному date_to) с closing_qty > 0
+create or replace view public.ogf_stock_current
+with (security_invoker = true)
+as
+select
+  l.report_id,
+  r.date_from,
+  r.date_to,
+  r.warehouse,
+  l.code,
+  l.name,
+  l.unit,
+  l.category,
+  l.mnn,
+  l.price,
+  l.opening_qty,
+  l.opening_sum,
+  l.receipt_qty,
+  l.receipt_sum,
+  l.expense_qty,
+  l.expense_sum,
+  l.closing_qty,
+  l.closing_sum
+from public.ogf_ledger l
+join public.ogf_reports r
+  on r.id = l.report_id
+where r.id = (
+  select r2.id
+  from public.ogf_reports r2
+  order by r2.date_to desc, r2.date_from desc, r2.uploaded_at desc, r2.id desc
+  limit 1
+)
+and l.closing_qty > 0;
+
+revoke all on public.ogf_stock_current from public, anon, authenticated;
+grant select on public.ogf_stock_current to service_role;
+
+-- Транзакционное сохранение отчёта ОГФ с проверкой пересечения периодов
+create or replace function public.ogf_save_report(
+  p_date_from date,
+  p_date_to date,
+  p_warehouse text,
+  p_uploaded_by bigint,
+  p_rows jsonb,
+  p_force boolean default false
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+set statement_timeout = '60s'
+as $$
+declare
+  v_same_id bigint;
+  v_overlap_list text;
+  v_report_id bigint;
+  v_items_count int;
+  v_replaced boolean := false;
+begin
+  if p_date_from is null or p_date_to is null or p_date_from > p_date_to then
+    raise exception 'INVALID_PERIOD: Некорректный период отчёта ОГФ.';
+  end if;
+
+  if p_rows is null or jsonb_typeof(p_rows) <> 'array' then
+    raise exception 'EMPTY_OR_INVALID_ROWS: Данные отчёта ОГФ должны быть JSON-массивом.';
+  end if;
+
+  v_items_count := jsonb_array_length(p_rows);
+  if v_items_count = 0 then
+    raise exception 'EMPTY_OGF_REPORT: В отчёте ОГФ отсутствуют позиции для сохранения.';
+  end if;
+
+  lock table public.ogf_reports in exclusive mode;
+  lock table public.ogf_ledger in exclusive mode;
+
+  -- Проверяем точное совпадение периода (его всегда заменяем)
+  select r.id
+  into v_same_id
+  from public.ogf_reports r
+  where r.date_from = p_date_from
+    and r.date_to = p_date_to
+  limit 1;
+
+  -- Проверяем пересечение с другими периодами (если не задана подпись force — отказываем)
+  select string_agg(
+    to_char(r.date_from, 'DD.MM.YYYY') || '–' || to_char(r.date_to, 'DD.MM.YYYY'),
+    ', ' order by r.date_from, r.date_to
+  )
+  into v_overlap_list
+  from public.ogf_reports r
+  where r.id <> coalesce(v_same_id, -1)
+    and r.date_from <= p_date_to
+    and r.date_to >= p_date_from;
+
+  if v_overlap_list is not null and not coalesce(p_force, false) then
+    raise exception 'OVERLAPPING_PERIOD: Период отчёта пересекается с уже загруженными (%). Отправьте файл с подписью force, чтобы сохранить.', v_overlap_list;
+  end if;
+
+  -- При совпадении периода удаляем прежний отчёт (позиции удалятся каскадно)
+  if v_same_id is not null then
+    delete from public.ogf_reports where id = v_same_id;
+    v_replaced := true;
+  end if;
+
+  insert into public.ogf_reports (date_from, date_to, warehouse, uploaded_by, items_count)
+  values (p_date_from, p_date_to, p_warehouse, p_uploaded_by, v_items_count)
+  returning id into v_report_id;
+
+  insert into public.ogf_ledger (
+    report_id,
+    code,
+    name,
+    unit,
+    category,
+    mnn,
+    price,
+    opening_qty,
+    opening_sum,
+    receipt_qty,
+    receipt_sum,
+    expense_qty,
+    expense_sum,
+    closing_qty,
+    closing_sum
+  )
+  select
+    v_report_id,
+    r->>'code',
+    r->>'name',
+    r->>'unit',
+    nullif(r->>'category', ''),
+    nullif(r->>'mnn', ''),
+    nullif(r->>'price', '')::numeric,
+    coalesce(nullif(r->>'opening_qty', '')::numeric, 0),
+    coalesce(nullif(r->>'opening_sum', '')::numeric, 0),
+    coalesce(nullif(r->>'receipt_qty', '')::numeric, 0),
+    coalesce(nullif(r->>'receipt_sum', '')::numeric, 0),
+    coalesce(nullif(r->>'expense_qty', '')::numeric, 0),
+    coalesce(nullif(r->>'expense_sum', '')::numeric, 0),
+    coalesce(nullif(r->>'closing_qty', '')::numeric, 0),
+    coalesce(nullif(r->>'closing_sum', '')::numeric, 0)
+  from jsonb_array_elements(p_rows) as r;
+
+  return jsonb_build_object(
+    'report_id', v_report_id,
+    'replaced', v_replaced,
+    'items_count', v_items_count,
+    'overlapped_periods', coalesce(v_overlap_list, '')
+  );
+end;
+$$;
+
+-- Поиск позиций по текущему остатку склада ОГФ (аналогично search_items)
+drop function if exists public.ogf_search_items(text, int, int);
+
+create or replace function public.ogf_search_items(
+  q text,
+  lim int default 5,
+  off int default 0
+)
+returns table (
+  code text,
+  name text,
+  unit text,
+  closing_qty numeric,
+  mnn text,
+  is_fuzzy boolean,
+  total_count bigint
+)
+language plpgsql
+stable
+security definer
+set search_path = public, extensions
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_nq text := public.norm_text(q);
+  v_tokens text[];
+  v_lim int := greatest(1, least(coalesce(lim, 5), 50));
+  v_off int := greatest(0, coalesce(off, 0));
+begin
+  if length(v_nq) < 2 then
+    return;
+  end if;
+
+  v_tokens := string_to_array(v_nq, ' ');
+
+  return query
+  with base as (
+    select
+      s.code,
+      s.name,
+      s.unit,
+      s.closing_qty,
+      s.mnn,
+      public.norm_text(s.name) as nn,
+      public.norm_text(s.mnn) as mn,
+      public.norm_text(s.code) as kn,
+      public.norm_text(s.name) || ' ' || public.norm_text(s.mnn) || ' ' || public.norm_text(s.code) as hay
+    from public.ogf_stock_current s
+  ),
+  exact as (
+    select b.code
+    from base b
+    where not exists (
+      select 1
+      from unnest(v_tokens) as t
+      where t <> '' and position(t in b.hay) = 0
+    )
+  ),
+  fuzzy as (
+    select b.code
+    from base b
+    where not exists (select 1 from exact)
+      and (
+        word_similarity(v_nq, b.nn) >= 0.55
+        or (b.mn <> '' and word_similarity(v_nq, b.mn) >= 0.55)
+      )
+  ),
+  picked as (
+    select e.code, false as fz from exact e
+    union all
+    select f.code, true as fz from fuzzy f
+  ),
+  ranked as (
+    select
+      b.code as out_code,
+      b.name as out_name,
+      b.unit as out_unit,
+      b.closing_qty as out_closing_qty,
+      b.mnn as out_mnn,
+      p.fz as out_is_fuzzy,
+      case
+        when b.kn <> '' and b.kn = v_nq then 0
+        when (b.nn <> '' and left(b.nn, length(v_nq)) = v_nq)
+          or (b.mn <> '' and left(b.mn, length(v_nq)) = v_nq) then 1
+        else 2
+      end as rnk,
+      greatest(word_similarity(v_nq, b.nn), word_similarity(v_nq, b.mn)) as sim
+    from base b
+    join picked p on p.code = b.code
+  )
+  select
+    r.out_code,
+    r.out_name,
+    r.out_unit,
+    r.out_closing_qty,
+    r.out_mnn,
+    r.out_is_fuzzy,
+    count(*) over() as out_total_count
+  from ranked r
+  order by r.rnk asc, r.sim desc, r.out_name asc
+  limit v_lim
+  offset v_off;
+end;
+$$;
+
+revoke all on function public.ogf_save_report(date, date, text, bigint, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.ogf_save_report(date, date, text, bigint, jsonb, boolean) to service_role;
+
+revoke all on function public.ogf_search_items(text, int, int) from public, anon, authenticated;
+grant execute on function public.ogf_search_items(text, int, int) to service_role;
 
 -- Обновляем кэш схемы PostgREST, чтобы новые таблицы, колонки и RPC сразу стали доступны API
 notify pgrst, 'reload schema';

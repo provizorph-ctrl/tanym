@@ -1,5 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getConfig } from './config';
+import type { OgfLedgerRowInput } from './ogfImport';
+import type { OgfCardEntry, OgfSearchItemsPage, OgfSearchItemSummary } from './ogfSearch';
 import type { StockRowInput } from './stockImport';
 
 /**
@@ -15,6 +17,7 @@ export interface BotUser {
   first_name: string | null;
   username: string | null;
   status: BotUserStatus;
+  ogf_access: boolean;
   created_at: string;
   decided_at: string | null;
   decided_by: number | null;
@@ -100,13 +103,31 @@ export interface StockSeriesEntry {
 }
 
 /**
+ * Активный режим текстового поиска пользователя (основной склад или склад ОГФ).
+ */
+export type UserSearchMode = 'main' | 'ogf';
+
+/**
  * Состояние последнего поиска пользователя в таблице user_state.
  */
 export interface UserSearchState {
   telegram_id: number;
   last_query: string | null;
   last_page: number;
+  search_mode?: UserSearchMode;
+  ogf_last_query?: string | null;
+  ogf_last_page?: number;
   updated_at: string;
+}
+
+/**
+ * Результат транзакционного сохранения отчёта ОГФ RPC ogf_save_report.
+ */
+export interface SaveOgfReportResult {
+  report_id: number;
+  replaced: boolean;
+  items_count: number;
+  overlapped_periods: string;
 }
 
 let cachedClient: SupabaseClient | null = null;
@@ -281,6 +302,30 @@ export async function upsertUserStatus(
   }
 
   return data as BotUser;
+}
+
+/**
+ * Выдаёт или отзывает доступ пользователя к модулю ОГФ (колонка ogf_access в bot_users).
+ */
+export async function setUserOgfAccess(
+  params: {
+    telegramId: number;
+    ogfAccess: boolean;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<BotUser | null> {
+  const { data, error } = await db
+    .from('bot_users')
+    .update({ ogf_access: params.ogfAccess })
+    .eq('telegram_id', params.telegramId)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка обновления ogf_access в bot_users', error);
+  }
+
+  return data as BotUser | null;
 }
 
 /**
@@ -465,12 +510,12 @@ export function formatSafeDbErrorForAdmin(
   const shortReason = raw.length > 350 ? `${raw.slice(0, 347)}...` : raw;
 
   if (
-    /PGRST202|Could not find the function .*?(replace_stock|undo_stock)|function .*?(replace_stock|undo_stock).*? does not exist/i.test(
+    /PGRST202|Could not find the function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items)|function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items).*? does not exist/i.test(
       raw,
     )
   ) {
     return (
-      'Ошибка базы данных: в Supabase не найдена SQL-функция обновления остатков (или не обновился кэш схемы).\n' +
+      'Ошибка базы данных: в Supabase не найдена SQL-функция обновления или поиска (или не обновился кэш схемы).\n' +
       'Выполните актуальный файл supabase/schema.sql в SQL Editor вашего проекта Supabase и повторите попытку.\n' +
       `Причина: ${shortReason}`
     );
@@ -568,7 +613,7 @@ export async function getDigestDays(
 }
 
 /**
- * Читает сохранённый поисковый запрос и страницу пользователя из таблицы user_state.
+ * Читает сохранённый поисковый запрос, режим поиска и страницу пользователя из таблицы user_state.
  */
 export async function getUserState(
   telegramId: number,
@@ -576,7 +621,9 @@ export async function getUserState(
 ): Promise<UserSearchState | null> {
   const { data, error } = await db
     .from('user_state')
-    .select('telegram_id, last_query, last_page, updated_at')
+    .select(
+      'telegram_id, last_query, last_page, search_mode, ogf_last_query, ogf_last_page, updated_at',
+    )
     .eq('telegram_id', telegramId)
     .maybeSingle();
 
@@ -584,11 +631,24 @@ export async function getUserState(
     throw formatDbError('Ошибка чтения user_state', error);
   }
 
-  return data as UserSearchState | null;
+  if (!data) {
+    return null;
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    telegram_id: Number(row.telegram_id),
+    last_query: row.last_query ? String(row.last_query) : null,
+    last_page: Math.max(1, Number(row.last_page) || 1),
+    search_mode: row.search_mode === 'ogf' ? 'ogf' : 'main',
+    ogf_last_query: row.ogf_last_query ? String(row.ogf_last_query) : null,
+    ogf_last_page: Math.max(1, Number(row.ogf_last_page) || 1),
+    updated_at: String(row.updated_at ?? ''),
+  };
 }
 
 /**
- * Сохраняет или обновляет последний поисковый запрос и текущую страницу в user_state.
+ * Сохраняет или обновляет последний поисковый запрос и текущую страницу основного склада в user_state.
  */
 export async function saveUserState(
   params: {
@@ -604,6 +664,7 @@ export async function saveUserState(
       telegram_id: params.telegramId,
       last_query: params.lastQuery,
       last_page: safePage,
+      search_mode: 'main',
       updated_at: new Date().toISOString(),
     },
     { onConflict: 'telegram_id' },
@@ -611,6 +672,58 @@ export async function saveUserState(
 
   if (error) {
     throw formatDbError('Ошибка записи user_state', error);
+  }
+}
+
+/**
+ * Переключает режим текстового поиска пользователя (main или ogf), не затрагивая сохранённые запросы.
+ */
+export async function setUserSearchMode(
+  params: {
+    telegramId: number;
+    mode: UserSearchMode;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const { error } = await db.from('user_state').upsert(
+    {
+      telegram_id: params.telegramId,
+      search_mode: params.mode,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'telegram_id' },
+  );
+
+  if (error) {
+    throw formatDbError('Ошибка переключения search_mode в user_state', error);
+  }
+}
+
+/**
+ * Сохраняет или обновляет последний поисковый запрос и страницу склада ОГФ в user_state.
+ */
+export async function saveOgfUserState(
+  params: {
+    telegramId: number;
+    lastQuery: string;
+    lastPage?: number;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const safePage = Math.max(1, Math.floor(params.lastPage ?? 1));
+  const { error } = await db.from('user_state').upsert(
+    {
+      telegram_id: params.telegramId,
+      search_mode: 'ogf',
+      ogf_last_query: params.lastQuery,
+      ogf_last_page: safePage,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'telegram_id' },
+  );
+
+  if (error) {
+    throw formatDbError('Ошибка записи ОГФ-состояния в user_state', error);
   }
 }
 
@@ -856,5 +969,159 @@ export async function listApprovedUserIds(
 
   return ids;
 }
+
+/**
+ * Транзакционно сохраняет отчёт «Материальная ведомость» ОГФ через RPC ogf_save_report.
+ */
+export async function saveOgfReport(
+  params: {
+    dateFrom: string;
+    dateTo: string;
+    warehouse: string;
+    uploadedBy: number;
+    rows: OgfLedgerRowInput[];
+    force?: boolean;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<SaveOgfReportResult> {
+  const { data, error } = await db.rpc('ogf_save_report', {
+    p_date_from: params.dateFrom,
+    p_date_to: params.dateTo,
+    p_warehouse: params.warehouse,
+    p_uploaded_by: params.uploadedBy,
+    p_rows: params.rows,
+    p_force: Boolean(params.force),
+  });
+
+  if (error) {
+    throw formatDbError('Ошибка ogf_save_report', error);
+  }
+
+  return data as SaveOgfReportResult;
+}
+
+/**
+ * Выполняет поиск по остаткам склада ОГФ (RPC ogf_search_items) и обогащает расходом/периодом
+ * без выборки цен и сумм.
+ */
+export async function searchOgfItems(
+  params: {
+    query: string;
+    limit?: number;
+    offset?: number;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<OgfSearchItemsPage> {
+  const lim = params.limit ?? 5;
+  const off = params.offset ?? 0;
+
+  const { data, error } = await db.rpc('ogf_search_items', {
+    q: params.query,
+    lim,
+    off,
+  });
+
+  if (error) {
+    throw formatDbError('Ошибка ogf_search_items', error);
+  }
+
+  const rows = (data ?? []) as Array<{
+    code: string;
+    name: string;
+    unit: string;
+    closing_qty: number | string;
+    mnn: string | null;
+    is_fuzzy?: boolean;
+    total_count: number | string;
+  }>;
+
+  if (rows.length === 0) {
+    return { items: [], totalCount: 0, isFuzzy: false };
+  }
+
+  const totalCount = Number(rows[0].total_count) || 0;
+  const isFuzzy = rows.some((row) => Boolean(row.is_fuzzy));
+
+  // Дочитываем только расход и границы периода для найденных кодов (цены и суммы не запрашиваются)
+  const codes = rows.map((r) => r.code);
+  const { data: extraData, error: extraError } = await db
+    .from('ogf_stock_current')
+    .select('code, expense_qty, date_from, date_to')
+    .in('code', codes);
+
+  if (extraError) {
+    throw formatDbError('Ошибка чтения периода/расхода ogf_stock_current', extraError);
+  }
+
+  const extraByCode = new Map<
+    string,
+    { expense_qty: number; date_from: string | null; date_to: string | null }
+  >();
+  for (const row of (extraData ?? []) as Array<Record<string, unknown>>) {
+    const code = String(row.code ?? '');
+    if (code) {
+      extraByCode.set(code, {
+        expense_qty: Number(row.expense_qty) || 0,
+        date_from: row.date_from ? String(row.date_from) : null,
+        date_to: row.date_to ? String(row.date_to) : null,
+      });
+    }
+  }
+
+  const items: OgfSearchItemSummary[] = rows.map((row) => {
+    const extra = extraByCode.get(row.code);
+    return {
+      code: row.code,
+      name: row.name,
+      unit: row.unit,
+      closing_qty: Number(row.closing_qty) || 0,
+      mnn: row.mnn ?? null,
+      is_fuzzy: Boolean(row.is_fuzzy),
+      expense_qty: extra?.expense_qty ?? 0,
+      date_from: extra?.date_from ?? null,
+      date_to: extra?.date_to ?? null,
+    };
+  });
+
+  return { items, totalCount, isFuzzy };
+}
+
+/**
+ * Возвращает данные одной позиции склада ОГФ для карточки по коду (цены и суммы не запрашиваются).
+ */
+export async function getOgfCardEntry(
+  code: string,
+  db: SupabaseClient = getDb(),
+): Promise<OgfCardEntry | null> {
+  const { data, error } = await db
+    .from('ogf_stock_current')
+    .select(
+      'code, name, unit, category, mnn, expense_qty, closing_qty, date_from, date_to',
+    )
+    .eq('code', code)
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка чтения карточки ogf_stock_current', error);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    code: String(row.code ?? ''),
+    name: String(row.name ?? ''),
+    unit: String(row.unit ?? ''),
+    category: row.category ? String(row.category) : null,
+    mnn: row.mnn ? String(row.mnn) : null,
+    expense_qty: Number(row.expense_qty) || 0,
+    closing_qty: Number(row.closing_qty) || 0,
+    date_from: String(row.date_from ?? ''),
+    date_to: String(row.date_to ?? ''),
+  };
+}
+
 
 
