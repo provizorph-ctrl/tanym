@@ -168,9 +168,12 @@ export function countOgfPeriodDays(
   return Math.max(1, diffDays);
 }
 
+// Неразрывный пробел для разделителя тысяч, чтобы числа на мобильном экране не переносились по строкам
+const NBSP = '\u00A0';
+
 /**
- * Форматирует число до 3 знаков после точки без лишних нулей и с пробелами тысяч
- * (например: 143.889, 26.51, 1 200).
+ * Форматирует число до 3 знаков после точки без лишних нулей и с неразрывными пробелами тысяч
+ * (например: 143.889, 26.51, 1\u00A0200).
  */
 export function formatOgfQuantity(value: number): string {
   if (!Number.isFinite(value)) {
@@ -179,7 +182,7 @@ export function formatOgfQuantity(value: number): string {
   const rounded = Math.round(value * 1000) / 1000;
   const normalized = Object.is(rounded, -0) ? 0 : rounded;
   const [intPart, fracPart] = normalized.toFixed(3).split('.');
-  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, NBSP);
   const trimmedFrac = fracPart ? fracPart.replace(/0+$/, '') : '';
   return trimmedFrac ? `${formattedInt}.${trimmedFrac}` : formattedInt;
 }
@@ -194,12 +197,12 @@ export function formatOgfDailyRate(rate: number): string {
   const precision = rate >= 1 ? 10 : rate >= 0.01 ? 100 : 1000;
   const rounded = Math.round(rate * precision) / precision;
   const [intPart, fracPart] = String(rounded).split('.');
-  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, NBSP);
   return fracPart ? `${formattedInt}.${fracPart}` : formattedInt;
 }
 
 /**
- * Форматирует денежную сумму (для администраторов в топе расходов).
+ * Форматирует денежную сумму с неразрывным пробелом тысяч (для администраторов в топе расходов).
  */
 export function formatOgfMoney(value: number): string {
   if (!Number.isFinite(value)) {
@@ -208,9 +211,19 @@ export function formatOgfMoney(value: number): string {
   const rounded = Math.round(value * 100) / 100;
   const normalized = Object.is(rounded, -0) ? 0 : rounded;
   const [intPart, fracPart] = normalized.toFixed(2).split('.');
-  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const formattedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, NBSP);
   const trimmedFrac = fracPart ? fracPart.replace(/0+$/, '') : '';
   return trimmedFrac ? `${formattedInt}.${trimmedFrac}` : formattedInt;
+}
+
+/**
+ * Форматирует оценку запаса в днях: при запасе меньше 1 дня выводит «хватит меньше чем на 1 дн.».
+ */
+export function formatOgfSupplyPhrase(supplyDays: number): string {
+  if (!Number.isFinite(supplyDays) || supplyDays < 1) {
+    return 'хватит меньше чем на 1 дн.';
+  }
+  return `хватит на ${formatOgfDailyRate(supplyDays)} дн.`;
 }
 
 /**
@@ -372,8 +385,10 @@ export function formatOgfCardView(params: {
   let supplyLine: string;
   if (avgDaily > 0) {
     const supplyDays = entry.closing_qty / avgDaily;
-    const supplyStr = formatOgfDailyRate(supplyDays);
-    supplyLine = `⏳ Запас: <b>≈ ${supplyStr} дн.</b>`;
+    supplyLine =
+      supplyDays < 1
+        ? '⏳ Запас: <b>хватит меньше чем на 1 дн.</b>'
+        : `⏳ Запас: <b>≈ ${formatOgfDailyRate(supplyDays)} дн.</b>`;
   } else {
     supplyLine = '⏳ Запас: без расхода за период';
   }
@@ -484,7 +499,7 @@ function formatConsumptionMetricsLine(
   const dailyStr = formatOgfDailyRate(item.avg_daily);
   const supplyStr =
     item.supply_days !== null
-      ? `хватит на ${formatOgfDailyRate(item.supply_days)} дн.`
+      ? formatOgfSupplyPhrase(item.supply_days)
       : 'без расхода';
 
   let line = `   <b>${qtyStr} ${unitStr}</b> за период · ≈ ${dailyStr}/день · ${supplyStr}`;
@@ -850,7 +865,11 @@ export function formatOgfStatsCardView(params: {
 
   lines.push('');
   if (primarySupply !== null) {
-    lines.push(`⏳ Запас: <b>≈ ${formatOgfDailyRate(primarySupply)} дн.</b>`);
+    lines.push(
+      primarySupply < 1
+        ? '⏳ Запас: <b>хватит меньше чем на 1 дн.</b>'
+        : `⏳ Запас: <b>≈ ${formatOgfDailyRate(primarySupply)} дн.</b>`,
+    );
   } else {
     lines.push('⏳ Запас: без расхода за период');
   }

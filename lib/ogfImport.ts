@@ -57,6 +57,7 @@ export interface OgfImportReport {
   warehouse: string;
   rows: OgfLedgerRowInput[];
   itemsCount: number;
+  skippedNonItemCount: number;
   withExpenseCount: number;
   withReceiptCount: number;
   fractionalCount: number;
@@ -191,6 +192,22 @@ function extractCellText(cell: ExcelJS.Cell | undefined): string {
     }
   }
   return '';
+}
+
+/**
+ * Извлекает текст строго из указанной колонки строки.
+ * Если ячейка является ведомой частью горизонтального объединения (главная ячейка в другой колонке),
+ * возвращает пустую строку, чтобы заголовок группы/итога из колонки A/B не попадал в «Код» и «Ед.изм.».
+ */
+function extractOwnColumnText(row: ExcelJS.Row, colNumber: number): string {
+  const cell = row.getCell(colNumber);
+  if (cell.isMerged && cell.master) {
+    const masterCol = Number(cell.master.col);
+    if (Number.isFinite(masterCol) && masterCol !== colNumber) {
+      return '';
+    }
+  }
+  return extractCellText(cell);
 }
 
 /**
@@ -688,7 +705,18 @@ function detectOgfTableStructure(
       const sub = extractCellText(nextRow.getCell(c)).toLowerCase().replace(/ё/g, 'е');
 
       if (!detected.name && top.includes('номенклатура')) {
-        detected.name = c;
+        // Если «Номенклатура» в шапке объединена начиная с колонки A (отступ иерархии) и покрывает колонку B,
+        // реальное наименование позиций в строках таблицы находится в колонке B (индекс 2), а не в колонке A.
+        const col1Master = row.getCell(1).isMerged && row.getCell(1).master
+          ? row.getCell(1).master.address
+          : row.getCell(1).address;
+        const col2Cell = row.getCell(2);
+        const col2Master = col2Cell.isMerged && col2Cell.master ? col2Cell.master.address : col2Cell.address;
+        if (c === 1 && col2Cell.isMerged && col1Master === col2Master) {
+          detected.name = 2;
+        } else {
+          detected.name = c;
+        }
       } else if (!detected.account && top.includes('счет учета')) {
         detected.account = c;
       } else if (!detected.code && (top === 'код' || (top.includes('код') && !top.includes('штрихкод')))) {
@@ -978,13 +1006,36 @@ export async function parseOgfXlsxFile(
   const normalizedExpectedWarehouse = normalizeWarehouseLabel(foundWarehouse);
   let currentCategory: string | null = null;
   let fileTotals: OgfTotalsSummary | null = null;
+  let hasExactColATotal = false;
+  let skippedNonItemCount = 0;
+
+  // Проверяем, относится ли подпись (в колонке A, B или Номенклатуре) к служебным/групповым строкам
+  const isBlockedRowLabel = (label: string): boolean => {
+    if (!label) {
+      return false;
+    }
+    const lower = label.toLowerCase();
+    if (lower === 'итого' || /^итого(?:\s|$)/u.test(lower)) {
+      return true;
+    }
+    if (normalizeWarehouseLabel(label) === normalizedExpectedWarehouse) {
+      return true;
+    }
+    if (label.startsWith('_') || /^1311_/u.test(label) || /^\d+_/u.test(label)) {
+      return true;
+    }
+    return false;
+  };
 
   for (let r = subHeaderRowIndex + 1; r <= worksheet.rowCount; r += 1) {
     const row = worksheet.getRow(r);
-    const nameText = extractCellText(row.getCell(columns.name));
-    const codeText = extractCellText(row.getCell(columns.code));
-    const unitText = extractCellText(row.getCell(columns.unit));
-    const col1Text = extractCellText(row.getCell(1));
+    // Читаем именно собственные значения колонок без «протекания» объединённых ячеек из A/B
+    const colAText = extractOwnColumnText(row, 1);
+    const colBText = extractOwnColumnText(row, 2);
+    const nameText = extractOwnColumnText(row, columns.name);
+    const codeText = extractOwnColumnText(row, columns.code);
+    const unitText = extractOwnColumnText(row, columns.unit);
+    const mnnRaw = extractOwnColumnText(row, columns.mnn);
 
     const openingQtyRes = extractCellNumber(row.getCell(columns.openingQty));
     const openingSumRes = extractCellNumber(row.getCell(columns.openingSum));
@@ -995,24 +1046,66 @@ export async function parseOgfXlsxFile(
     const closingQtyRes = extractCellNumber(row.getCell(columns.closingQty));
     const closingSumRes = extractCellNumber(row.getCell(columns.closingSum));
 
-    // Проверяем строку «Итого» (обычно в первой или второй колонке, без кода и ед.изм.)
-    const labelForTotal = (col1Text || nameText).toLowerCase();
-    if (/^итого(?:\s|$)/u.test(labelForTotal) && !codeText && !unitText) {
-      fileTotals = {
-        opening_qty: openingQtyRes.ok ? openingQtyRes.value : 0,
-        opening_sum: openingSumRes.ok ? openingSumRes.value : 0,
-        receipt_qty: receiptQtyRes.ok ? receiptQtyRes.value : 0,
-        receipt_sum: receiptSumRes.ok ? receiptSumRes.value : 0,
-        expense_qty: expenseQtyRes.ok ? expenseQtyRes.value : 0,
-        expense_sum: expenseSumRes.ok ? expenseSumRes.value : 0,
-        closing_qty: closingQtyRes.ok ? closingQtyRes.value : 0,
-        closing_sum: closingSumRes.ok ? closingSumRes.value : 0,
-      };
+    const hasAnyNumber = [
+      openingQtyRes,
+      openingSumRes,
+      receiptQtyRes,
+      receiptSumRes,
+      expenseQtyRes,
+      expenseSumRes,
+      closingQtyRes,
+      closingSumRes,
+    ].some((res) => !res.ok || !res.empty);
+
+    // Полностью пустые строки-разделители пропускаем без увеличения счётчика нетоварных строк
+    if (
+      !colAText &&
+      !colBText &&
+      !nameText &&
+      !codeText &&
+      !unitText &&
+      !mnnRaw &&
+      !hasAnyNumber
+    ) {
       continue;
     }
 
-    // Строка позиции: обязательно заполнены «Код» и «Ед.изм.» (и название)
-    if (codeText && unitText && nameText) {
+    // Проверяем строку «Итого» (приоритетно колонка A): читаем как эталон для сверки, но никогда не сохраняем
+    const isColATotalExact = /^итого$/iu.test(colAText);
+    const isTotalRow =
+      /^итого(?:\s|$)/iu.test(colAText) ||
+      (!colAText && /^итого(?:\s|$)/iu.test(colBText)) ||
+      (!colAText && !colBText && /^итого(?:\s|$)/iu.test(nameText));
+
+    if (isTotalRow) {
+      if (isColATotalExact || !hasExactColATotal) {
+        fileTotals = {
+          opening_qty: openingQtyRes.ok ? openingQtyRes.value : 0,
+          opening_sum: openingSumRes.ok ? openingSumRes.value : 0,
+          receipt_qty: receiptQtyRes.ok ? receiptQtyRes.value : 0,
+          receipt_sum: receiptSumRes.ok ? receiptSumRes.value : 0,
+          expense_qty: expenseQtyRes.ok ? expenseQtyRes.value : 0,
+          expense_sum: expenseSumRes.ok ? expenseSumRes.value : 0,
+          closing_qty: closingQtyRes.ok ? closingQtyRes.value : 0,
+          closing_sum: closingSumRes.ok ? closingSumRes.value : 0,
+        };
+        if (isColATotalExact) {
+          hasExactColATotal = true;
+        }
+      }
+      skippedNonItemCount += 1;
+      continue;
+    }
+
+    // Позицией считается только строка с непустыми «Код» и «Ед.изм.», названием из колонки номенклатуры,
+    // числовым кодом (только цифры, как «00000048975») и без признаков групповой/складской строки
+    const isNumericCode = /^\d+$/.test(codeText);
+    const hasBlockedLabel =
+      isBlockedRowLabel(colAText) ||
+      isBlockedRowLabel(colBText) ||
+      isBlockedRowLabel(nameText);
+
+    if (codeText && unitText && nameText && isNumericCode && !hasBlockedLabel) {
       if (
         !openingQtyRes.ok ||
         !openingSumRes.ok ||
@@ -1028,7 +1121,6 @@ export async function parseOgfXlsxFile(
         );
       }
 
-      const mnnRaw = extractCellText(row.getCell(columns.mnn));
       const priceClosingRes = extractCellNumber(row.getCell(columns.priceClosing));
       const priceOpeningRes = extractCellNumber(row.getCell(columns.priceOpening));
 
@@ -1079,20 +1171,25 @@ export async function parseOgfXlsxFile(
       continue;
     }
 
-    // Не позиция: проверяем, не строка ли это категории (вида «1311_Лексредства ГЗ (239/052/102)»)
-    if (!codeText && !unitText && nameText) {
-      const normalizedName = normalizeWarehouseLabel(nameText);
-      if (
-        normalizedName === normalizedExpectedWarehouse ||
-        /^\d+$/.test(nameText) ||
-        /^склад(?:\s|$)/iu.test(nameText)
-      ) {
-        continue;
-      }
+    // Нетоварная строка (группа, склад, категория, строка без кода/ед.изм. и т.п.) — пропускаем
+    skippedNonItemCount += 1;
 
-      const parsedCategory = cleanOgfCategory(nameText);
-      if (parsedCategory) {
-        currentCategory = parsedCategory;
+    // Если это строка категории вида «1311_Лексредства ГЗ (239/052/102)» — запоминаем текущую категорию
+    const categoryCandidate = nameText || colBText;
+    if (!codeText && !unitText && categoryCandidate) {
+      const normalizedCandidate = normalizeWarehouseLabel(categoryCandidate);
+      const isIgnoredForCategory =
+        normalizedCandidate === normalizedExpectedWarehouse ||
+        /^\d+$/.test(categoryCandidate) ||
+        /^склад(?:\s|$)/iu.test(categoryCandidate) ||
+        categoryCandidate.startsWith('_') ||
+        /^итого(?:\s|$)/iu.test(categoryCandidate);
+
+      if (!isIgnoredForCategory) {
+        const parsedCategory = cleanOgfCategory(categoryCandidate);
+        if (parsedCategory) {
+          currentCategory = parsedCategory;
+        }
       }
     }
   }
@@ -1100,7 +1197,7 @@ export async function parseOgfXlsxFile(
   const rows = Array.from(dedupedRows.values());
   if (rows.length === 0) {
     throw new OgfImportError(
-      'В файле не найдено ни одной позиции (строки с заполненными «Код» и «Ед.изм.»).',
+      'В файле не найдено ни одной позиции (строки с заполненными цифровым «Код» и «Ед.изм.»).',
     );
   }
 
@@ -1170,10 +1267,12 @@ export async function parseOgfXlsxFile(
     ];
 
     for (const [key, label] of checks) {
-      const diff = Math.abs(computedTotals[key] - fileTotals[key]);
-      if (diff > TOTALS_TOLERANCE) {
+      const diff = computedTotals[key] - fileTotals[key];
+      const absDiff = Math.abs(diff);
+      if (absDiff > TOTALS_TOLERANCE) {
+        const sign = diff >= 0 ? '+' : '−';
         mismatches.push(
-          `${label} (разница ${diff.toFixed(2)})`,
+          `${label} (на ${sign}${absDiff.toFixed(2)})`,
         );
       }
     }
@@ -1193,6 +1292,7 @@ export async function parseOgfXlsxFile(
     warehouse: foundWarehouse,
     rows,
     itemsCount: rows.length,
+    skippedNonItemCount,
     withExpenseCount,
     withReceiptCount,
     fractionalCount,
@@ -1219,7 +1319,7 @@ export function formatOgfUploadReport(
   } else if (report.totalsCheck.matched) {
     totalsLine = '✅ сошлись (допуск 0.5)';
   } else {
-    totalsLine = `❌ не сошлись (${report.totalsCheck.mismatches.slice(0, 3).join(', ')})`;
+    totalsLine = `❌ не сошлись (${report.totalsCheck.mismatches.join('; ')})`;
   }
 
   const statusHeading = dbResult.replaced
@@ -1232,6 +1332,7 @@ export function formatOgfUploadReport(
     `• Период: ${periodStr}`,
     `• Склад: ${report.warehouse}`,
     `• Позиций: ${report.itemsCount}`,
+    `• Пропущено нетоварных строк: ${report.skippedNonItemCount}`,
     `• С расходом: ${report.withExpenseCount}`,
     `• С приходом: ${report.withReceiptCount}`,
     `• Итоги: ${totalsLine}`,

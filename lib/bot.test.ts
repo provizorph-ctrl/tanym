@@ -2367,6 +2367,7 @@ test('ogfImport parses 1C Material Statement xlsx with merged cells, cleans cate
   assert.equal(parsed.dateTo, '2026-12-03');
   assert.equal(parsed.warehouse, 'Отделение ОГФ');
   assert.equal(parsed.itemsCount, 2);
+  assert.equal(parsed.skippedNonItemCount, 4);
   assert.equal(parsed.withExpenseCount, 2);
   assert.equal(parsed.withReceiptCount, 1);
   assert.equal(parsed.fractionalCount, 1);
@@ -2389,6 +2390,7 @@ test('ogfImport parses 1C Material Statement xlsx with merged cells, cleans cate
   const reportStr = formatOgfUploadReport(parsed, { replaced: true });
   assert.match(reportStr, /01\.12\.2026 – 03\.12\.2026/);
   assert.match(reportStr, /Позиций: 2/);
+  assert.match(reportStr, /Пропущено нетоварных строк: 4/);
   assert.match(reportStr, /✅ сошлись/);
   assert.match(reportStr, /Позиций с дробными количествами: 1/);
 
@@ -2432,7 +2434,7 @@ test('ogfSearch formats mobile 5-item list and card without prices or sums', asy
   assert.equal(countOgfPeriodDays('2026-12-03', '2026-12-03'), 1);
   assert.equal(formatOgfQuantity(143.889), '143.889');
   assert.equal(formatOgfQuantity(26.5), '26.5');
-  assert.equal(formatOgfQuantity(1200), '1 200');
+  assert.equal(formatOgfQuantity(1200), '1\u00A0200');
 
   const listView = formatOgfSearchResultsView({
     query: 'цикл <тест> & 1',
@@ -2466,7 +2468,7 @@ test('ogfSearch formats mobile 5-item list and card without prices or sums', asy
 
   assert.match(listView.text, /^Найдено 7 \(ОГФ\) по запросу «цикл &lt;тест&gt; &amp; 1»/);
   assert.match(listView.text, /📦 <b>143\.889 табл<\/b> · расход ≈ 8\.8\/день/);
-  assert.match(listView.text, /📦 <b>1 200 шт<\/b> · расход 0\/день/);
+  assert.match(listView.text, /📦 <b>1\u00A0200 шт<\/b> · расход 0\/день/);
   assert.deepEqual(
     listView.replyMarkup.inline_keyboard[0].map((b) => ({
       text: (b as { text: string }).text,
@@ -2575,7 +2577,7 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
   ws.getRow(8).getCell(2).value = '1311_Лексредства ГЗ (100)';
   const d1 = ws.getRow(9);
   d1.getCell(2).value = 'Сандиммун Неорал 100 мг';
-  d1.getCell(6).value = 'OGF001';
+  d1.getCell(6).value = '00000000001';
   d1.getCell(7).value = 'табл';
   d1.getCell(9).value = 'Циклоспорин';
   d1.getCell(10).value = 1500;
@@ -3090,7 +3092,7 @@ test('OGF Stage 2 unit formatting: Top, LowStock filter/sort, 14-day sparkline, 
     isAdmin: true,
   });
   assert.match(topAdmin.text, /^📈 <b>Топ расходов ОГФ<\/b>[\s\S]*1\. Дорогой препарат/);
-  assert.match(topAdmin.text, /сумма <b>950 000<\/b>/);
+  assert.match(topAdmin.text, /сумма <b>950\u00A0000<\/b>/);
   const adminBtnTexts = topAdmin.replyMarkup.inline_keyboard.flat().map((b) => b.text);
   assert.ok(adminBtnTexts.includes('📦 Сортировать по количеству'));
 
@@ -3542,7 +3544,7 @@ test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Stat
   await bot.handleUpdate(makeCallbackUpdate(806, 1001, 'ogft:r:30:0:s:1'));
   const topAdminText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
   assert.match(topAdminText, /1\. Позиция ОГФ 12/);
-  assert.match(topAdminText, /9 000 000/);
+  assert.match(topAdminText, /9\u00A0000\u00A0000/);
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(807, 5001, 'ogft:xls:30:1:q'));
@@ -3866,6 +3868,198 @@ test('OGF period extraction: single-day, all top-12 cells, Период row, cap
   ]);
   assert.match(String(calls.at(-1)?.payload.text), /• Период: 03\.12\.2026/);
 });
+
+test('OGF parser rejects merged group/total rows, checks Итого totals & skipped count, and formats NBSP + <1 day supply', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const { formatOgfUploadReport, parseOgfXlsxFile } = await import('./ogfImport');
+  const {
+    formatOgfCardView,
+    formatOgfMoney,
+    formatOgfQuantity,
+    formatOgfStatsCardView,
+    formatOgfTopResultsView,
+  } = await import('./ogfSearch');
+
+  // 1. Собираем ведомость с объединёнными групповыми/итоговыми строками, числами без кода/ед.изм. и нецифровым кодом
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Лист1');
+  ws.getCell('A2').value = 'Материальная ведомость за 03.12.2026 г.';
+  ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+
+  const h = ws.getRow(6);
+  // Объединённая шапка «Номенклатура» по A6:D6 — имя должно браться из колонки B, а не A
+  h.getCell(1).value = 'Номенклатура';
+  ws.mergeCells('A6:D6');
+  h.getCell(5).value = 'Счет учета';
+  h.getCell(6).value = 'Код';
+  h.getCell(7).value = 'Ед.изм.';
+  h.getCell(11).value = 'Начальный остаток';
+  h.getCell(13).value = 'Итого приход';
+  h.getCell(15).value = 'Итого расход';
+  h.getCell(18).value = 'Конечный остаток';
+
+  const sh = ws.getRow(7);
+  sh.getCell(11).value = 'Количество';
+  sh.getCell(12).value = 'Сумма';
+  sh.getCell(13).value = 'Количество';
+  sh.getCell(14).value = 'Сумма';
+  sh.getCell(15).value = 'Количество';
+  sh.getCell(16).value = 'Сумма';
+  sh.getCell(18).value = 'Количество';
+  sh.getCell(19).value = 'Сумма';
+
+  // Групповая строка «_Склады медсестер» с числами и объединением A8:G8 (в прошлом попадала в позиции!)
+  const grp1 = ws.getRow(8);
+  grp1.getCell(1).value = '_Склады медсестер';
+  ws.mergeCells('A8:G8');
+  grp1.getCell(11).value = 99999;
+  grp1.getCell(15).value = 99999;
+
+  // Строка склада «Отделение ОГФ» с объединением B9:G9 и числами
+  const grp2 = ws.getRow(9);
+  grp2.getCell(2).value = 'Отделение ОГФ';
+  ws.mergeCells('B9:G9');
+  grp2.getCell(11).value = 50000;
+
+  // Строка категории с числами, но без кода и единицы измерения
+  const catRow = ws.getRow(10);
+  catRow.getCell(2).value = '1311_Лексредства ГЗ (239/052/102)';
+  catRow.getCell(11).value = 100;
+  catRow.getCell(15).value = 10;
+
+  // Строка с названием только в колонке A, без названия в B, но с кодом и единицей -> не должна подставлять A
+  const colAOnly = ws.getRow(11);
+  colAOnly.getCell(1).value = 'Запасное название в колонке A';
+  colAOnly.getCell(6).value = '00000011111';
+  colAOnly.getCell(7).value = 'шт';
+  colAOnly.getCell(11).value = 5;
+
+  // Строка с нецифровым кодом (не похожим на 00000048975) -> игнорируется
+  const badCodeRow = ws.getRow(12);
+  badCodeRow.getCell(2).value = 'Лекарство с кривым кодом';
+  badCodeRow.getCell(6).value = 'ABC-123';
+  badCodeRow.getCell(7).value = 'шт';
+  badCodeRow.getCell(11).value = 10;
+
+  // Единственная валидная позиция
+  const validRow = ws.getRow(13);
+  validRow.getCell(2).value = 'Натрия хлорид 0,9% 200 мл';
+  validRow.getCell(6).value = '00000048975';
+  validRow.getCell(7).value = 'фл';
+  validRow.getCell(11).value = 100;
+  validRow.getCell(12).value = 10000;
+  validRow.getCell(13).value = 20;
+  validRow.getCell(14).value = 2000;
+  validRow.getCell(15).value = 15;
+  validRow.getCell(16).value = 1500;
+  validRow.getCell(18).value = 105;
+  validRow.getCell(19).value = 10500;
+
+  // Строка «Итого» (колонка A) с объединением A14:G14 и расхождением по расходу для проверки отчёта
+  const totalRow = ws.getRow(14);
+  totalRow.getCell(1).value = 'Итого';
+  ws.mergeCells('A14:G14');
+  totalRow.getCell(11).value = 100;
+  totalRow.getCell(12).value = 10000;
+  totalRow.getCell(13).value = 20;
+  totalRow.getCell(14).value = 2000;
+  totalRow.getCell(15).value = 25; // расхождение на -10.00
+  totalRow.getCell(16).value = 2500; // расхождение на -1000.00
+  totalRow.getCell(18).value = 105;
+  totalRow.getCell(19).value = 10500;
+
+  const buf = Buffer.from(await wb.xlsx.writeBuffer());
+  const report = await parseOgfXlsxFile(buf, 'Отделение ОГФ', {
+    now: new Date('2026-12-03T10:00:00+05:00'),
+  });
+
+  assert.equal(report.itemsCount, 1);
+  assert.equal(report.skippedNonItemCount, 6);
+  assert.equal(report.rows[0].code, '00000048975');
+  assert.equal(report.rows[0].name, 'Натрия хлорид 0,9% 200 мл');
+  assert.equal(report.rows[0].category, 'Лексредства ГЗ');
+  assert.equal(report.totalsCheck.totalRowFound, true);
+  assert.equal(report.totalsCheck.matched, false);
+  assert.equal(report.totalsCheck.mismatches.length, 2);
+
+  const adminMsg = formatOgfUploadReport(report, { replaced: false });
+  assert.match(adminMsg, /Позиций: 1/);
+  assert.match(adminMsg, /Пропущено нетоварных строк: 6/);
+  assert.match(adminMsg, /Расход кол-во \(на −10\.00\)/);
+  assert.match(adminMsg, /Расход сумма \(на −1000\.00\)/);
+
+  // 2. Форматирование для телефона: неразрывный пробел U+00A0 и «хватит меньше чем на 1 дн.»
+  assert.equal(formatOgfQuantity(3349.33), '3\u00A0349.33');
+  assert.equal(formatOgfMoney(123456.78), '123\u00A0456.78');
+
+  const topLessOneDay = formatOgfTopResultsView({
+    days: 30,
+    categoryIndex: 0,
+    categoryLabel: null,
+    isAdmin: true,
+    page: 1,
+    sortBy: 'q',
+    items: [
+      {
+        code: '00000048975',
+        name: 'Натрия хлорид',
+        unit: 'фл',
+        category: 'Растворы',
+        mnn: null,
+        expense_qty: 3349.33,
+        expense_sum: 123456.78,
+        closing_qty: 5,
+        closing_sum: 500,
+        covered_days: 30,
+        avg_daily: 111.64,
+        supply_days: 0.16,
+        report_days: 30,
+        period_from: '2026-11-04',
+        period_to: '2026-12-03',
+      },
+    ],
+  });
+  assert.match(topLessOneDay.text, /3\u00A0349\.33 фл/);
+  assert.match(topLessOneDay.text, /123\u00A0456\.78/);
+  assert.match(topLessOneDay.text, /хватит меньше чем на 1 дн\./);
+  assert.doesNotMatch(topLessOneDay.text, /0\.16 дн\./);
+
+  const cardLessOneDay = formatOgfCardView({
+    entry: {
+      code: '00000048975',
+      name: 'Натрия хлорид',
+      unit: 'фл',
+      category: 'Растворы',
+      mnn: null,
+      expense_qty: 3349.33,
+      closing_qty: 5,
+      date_from: '2026-12-01',
+      date_to: '2026-12-03',
+    },
+  });
+  assert.match(cardLessOneDay.text, /хватит меньше чем на 1 дн\./);
+
+  const statsLessOneDay = formatOgfStatsCardView({
+    meta: {
+      code: '00000048975',
+      name: 'Натрия хлорид',
+      unit: 'фл',
+      category: 'Растворы',
+      mnn: null,
+      closing_qty: 5,
+      latest_date_to: '2026-12-03',
+    },
+    windows: [
+      { windowDays: 7, expense_qty: 300, avg_daily: 100, covered_days: 3, supply_days: 0.05 },
+      { windowDays: 30, expense_qty: 300, avg_daily: 100, covered_days: 3, supply_days: 0.05 },
+      { windowDays: 90, expense_qty: 300, avg_daily: 100, covered_days: 3, supply_days: 0.05 },
+    ],
+    dailyRows: [],
+    endDateIso: '2026-12-03',
+  });
+  assert.match(statsLessOneDay.text, /хватит меньше чем на 1 дн\./);
+});
+
 
 
 

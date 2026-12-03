@@ -1086,5 +1086,19 @@ grant execute on function public.ogf_daily(text, int) to service_role;
 revoke all on function public.ogf_search_all_items(text, int, int) from public, anon, authenticated;
 grant execute on function public.ogf_search_all_items(text, int, int) to service_role;
 
+-- Разовая безопасная очистка ошибочно попавших итоговых и групповых строк из ogf_ledger
+delete from public.ogf_ledger as l
+where coalesce(btrim(l.code), '') = ''
+   or btrim(l.code) !~ '^\d+$'
+   or lower(btrim(l.name)) in ('итого')
+   or left(btrim(l.name), 1) = '_'
+   or lower(btrim(l.name)) = 'отделение огф'
+   or exists (
+     select 1
+     from public.ogf_reports as r
+     where r.id = l.report_id
+       and lower(btrim(l.name)) = lower(btrim(r.warehouse))
+   );
+
 -- Обновляем кэш схемы PostgREST, чтобы новые таблицы, колонки и RPC сразу стали доступны API
 notify pgrst, 'reload schema';
