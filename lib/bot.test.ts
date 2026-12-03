@@ -687,6 +687,7 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'digest_test',
       'ogf_grant',
       'ogf_revoke',
+      'ogf_days',
       'undo',
       'refresh',
     ],
@@ -2529,9 +2530,11 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
       telegram_id: number;
       last_query: string | null;
       last_page: number;
-      search_mode: 'main' | 'ogf';
+      search_mode: 'main' | 'ogf' | 'ogf_stats';
       ogf_last_query: string | null;
       ogf_last_page: number;
+      ogf_stats_last_query: string | null;
+      ogf_stats_last_page: number;
       updated_at: string;
     }
   >();
@@ -2542,6 +2545,8 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
     search_mode: 'main',
     ogf_last_query: null,
     ogf_last_page: 1,
+    ogf_stats_last_query: null,
+    ogf_stats_last_page: 1,
     updated_at: '2026-12-01T00:00:00Z',
   });
 
@@ -2625,6 +2630,8 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
             search_mode: 'main' as const,
             ogf_last_query: null,
             ogf_last_page: 1,
+            ogf_stats_last_query: null,
+            ogf_stats_last_page: 1,
             updated_at: '2026-12-01T00:00:00Z',
           };
           cur.last_query = lastQuery;
@@ -2684,6 +2691,34 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
           const cur = states.get(telegramId)!;
           cur.ogf_last_query = lastQuery;
           cur.ogf_last_page = lastPage ?? 1;
+        },
+        async getLowDays() {
+          return 7;
+        },
+        async setLowDays() {},
+        async getConsumption() {
+          return [];
+        },
+        async listCategories() {
+          return [];
+        },
+        async getDaily() {
+          return [];
+        },
+        async searchAllItems({ query, limit = 5, offset = 0 }) {
+          return {
+            items: ogfItems.slice(offset, offset + limit),
+            totalCount: query ? ogfItems.length : 0,
+            isFuzzy: false,
+          };
+        },
+        async getStatsItemMeta() {
+          return null;
+        },
+        async saveOgfStatsUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId)!;
+          cur.ogf_stats_last_query = lastQuery;
+          cur.ogf_stats_last_page = lastPage ?? 1;
         },
       },
     },
@@ -2784,7 +2819,7 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
   assert.match(String(calls.at(-1)?.payload.text), /Отчёт ОГФ успешно загружен/);
   assert.match(String(calls.at(-1)?.payload.text), /02\.12\.2026–04\.12\.2026/);
 
-  // 4. Меню «🏥 ОГФ» -> заглушки и вход в режим поиска ОГФ (без порчи last_query/last_page основного поиска!)
+  // 4. Меню «🏥 ОГФ» -> разделы этапа 2 и вход в режим поиска ОГФ (без порчи last_query/last_page основного поиска!)
   calls.length = 0;
   await bot.handleUpdate(makeMessageUpdate(708, 5001, KEYBOARD_BUTTONS.ogf));
   const ogfMenuPayload = calls.at(-1)?.payload;
@@ -2792,11 +2827,13 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(709, 5001, 'ogf:menu:top'));
-  assert.equal(calls.at(-1)?.payload.text, 'Раздел в разработке.');
+  const topEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
+  assert.match(String(topEdit?.text), /Топ расходов ОГФ/);
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(710, 5001, 'ogf:menu:stats'));
-  assert.equal(calls.at(-1)?.payload.text, 'Раздел в разработке.');
+  assert.equal(states.get(5001)?.search_mode, 'ogf_stats');
+  assert.match(String(calls.at(-1)?.payload.text), /Статистика позиции ОГФ/);
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(711, 5001, 'ogf:menu:search'));
@@ -2927,6 +2964,638 @@ test('parseOgfXlsxFile handles 1C .xlsx with unprefixed drawings (ExcelJS anchor
       err instanceof OgfImportError && /\.xls/i.test(err.message) && /\.xlsx/i.test(err.message),
   );
 });
+
+test('OGF Stage 2 unit formatting: Top, LowStock filter/sort, 14-day sparkline, stats card & Excel workbooks', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const {
+    buildOgfSparkline,
+    filterAndSortOgfLowStock,
+    formatOgfLowStockView,
+    formatOgfStatsCardView,
+    formatOgfTopResultsView,
+    parseOgfLowDaysArg,
+  } = await import('./ogfSearch');
+  const { buildOgfItemExcelBuffer, buildOgfPeriodExcelBuffer } = await import(
+    './ogfExcel'
+  );
+
+  // 1. Валидация /ogf_days N
+  assert.equal(parseOgfLowDaysArg('/ogf_days 7'), 7);
+  assert.equal(parseOgfLowDaysArg('/ogf_days 1'), 1);
+  assert.equal(parseOgfLowDaysArg('/ogf_days 90'), 90);
+  assert.equal(parseOgfLowDaysArg('/ogf_days 0'), null);
+  assert.equal(parseOgfLowDaysArg('/ogf_days 91'), null);
+  assert.equal(parseOgfLowDaysArg('/ogf_days abc'), null);
+  assert.equal(parseOgfLowDaysArg('/ogf_days'), null);
+
+  const sampleConsumption = [
+    {
+      code: 'C001',
+      name: 'Очень длинное наименование препарата ОГФ которое точно должно обрезаться ровно до пятидесяти символов',
+      unit: 'амп',
+      category: 'Антибиотики',
+      mnn: 'Меропенем',
+      expense_qty: 115.75,
+      expense_sum: 250_000,
+      closing_qty: 185.25,
+      closing_sum: 400_000,
+      covered_days: 3,
+      avg_daily: 38.5833,
+      supply_days: 4.8,
+      report_days: 12,
+      period_from: '2026-12-01',
+      period_to: '2026-12-12',
+    },
+    {
+      code: 'C002',
+      name: 'Дорогой препарат без большого количества',
+      unit: 'фл',
+      category: 'Онко',
+      mnn: 'Ритуксимаб',
+      expense_qty: 2,
+      expense_sum: 950_000,
+      closing_qty: 2,
+      closing_sum: 950_000,
+      covered_days: 3,
+      avg_daily: 0.6667,
+      supply_days: 3.0,
+      report_days: 12,
+      period_from: '2026-12-01',
+      period_to: '2026-12-12',
+    },
+    {
+      code: 'C003',
+      name: 'Препарат с мелким расходом < 1',
+      unit: 'табл',
+      category: 'Антибиотики',
+      mnn: null,
+      expense_qty: 0.5,
+      expense_sum: 100,
+      closing_qty: 0.25,
+      closing_sum: 50,
+      covered_days: 3,
+      avg_daily: 0.1667,
+      supply_days: 1.5,
+      report_days: 12,
+      period_from: '2026-12-01',
+      period_to: '2026-12-12',
+    },
+    {
+      code: 'C004',
+      name: 'Препарат с достаточным запасом',
+      unit: 'шт',
+      category: 'Антибиотики',
+      mnn: null,
+      expense_qty: 10,
+      expense_sum: 1000,
+      closing_qty: 200,
+      closing_sum: 20000,
+      covered_days: 3,
+      avg_daily: 3.3333,
+      supply_days: 60,
+      report_days: 12,
+      period_from: '2026-12-01',
+      period_to: '2026-12-12',
+    },
+  ];
+
+  // 2. Топ расходов: обычный пользователь (без сумм и кнопки сортировки по сумме)
+  const topUser = formatOgfTopResultsView({
+    days: 30,
+    categoryIndex: 0,
+    categoryLabel: null,
+    items: sampleConsumption,
+    page: 1,
+    sortBy: 's', // при isAdmin=false должно принудительно сброситься на 'q'
+    isAdmin: false,
+  });
+  assert.match(topUser.text, /Данные за 12 дн\. из выбранных 30/);
+  assert.match(topUser.text, /<b>115\.75 амп<\/b> за период · ≈ 38\.6\/день · хватит на 4\.8 дн\./);
+  assert.equal(topUser.text.includes('250 000'), false);
+  assert.equal(topUser.text.includes('950 000'), false);
+  const topUserFirstLine = topUser.text.split('\n').find((l) => l.startsWith('1. '))!;
+  assert.ok(topUserFirstLine.slice(3).length <= 50);
+  const userBtnTexts = topUser.replyMarkup.inline_keyboard.flat().map((b) => b.text);
+  assert.equal(userBtnTexts.some((t) => /сумме/i.test(t)), false);
+  assert.ok(userBtnTexts.includes('📥 Excel за период'));
+
+  // 3. Топ расходов: админ видит суммы и может сортировать по сумме
+  const topAdmin = formatOgfTopResultsView({
+    days: 30,
+    categoryIndex: 0,
+    categoryLabel: null,
+    items: sampleConsumption,
+    page: 1,
+    sortBy: 's',
+    isAdmin: true,
+  });
+  assert.match(topAdmin.text, /^📈 <b>Топ расходов ОГФ<\/b>[\s\S]*1\. Дорогой препарат/);
+  assert.match(topAdmin.text, /сумма <b>950 000<\/b>/);
+  const adminBtnTexts = topAdmin.replyMarkup.inline_keyboard.flat().map((b) => b.text);
+  assert.ok(adminBtnTexts.includes('📦 Сортировать по количеству'));
+
+  // 4. «Скоро закончится»: исключается expense_qty < 1 и supply_days > lowDays, сортировка по возрастанию supply_days, без сумм
+  const lowFiltered = filterAndSortOgfLowStock(sampleConsumption, 7);
+  assert.deepEqual(
+    lowFiltered.map((i) => i.code),
+    ['C002', 'C001'],
+  );
+  const lowView = formatOgfLowStockView({
+    items: sampleConsumption,
+    lowDays: 7,
+    page: 1,
+  });
+  assert.match(lowView.text, /Данные за 12 дн\. из выбранных 30/);
+  assert.equal(lowView.text.includes('950 000'), false);
+  assert.equal(lowView.text.includes('C003'), false);
+
+  // 5. Спарклайн 14 дней (только однодневные отчёты) и многодневные строки
+  const dailyRows = [
+    {
+      report_id: 1,
+      date_from: '2026-12-01',
+      date_to: '2026-12-05',
+      period_days: 5,
+      is_single_day: false,
+      expense_qty: 50,
+      expense_sum: 5000,
+      receipt_qty: 0,
+      receipt_sum: 0,
+      closing_qty: 100,
+      closing_sum: 10000,
+      avg_daily: 10,
+      summary_line: 'за период 01.12–05.12: всего 50, в среднем 10/день',
+    },
+    {
+      report_id: 2,
+      date_from: '2026-12-10',
+      date_to: '2026-12-10',
+      period_days: 1,
+      is_single_day: true,
+      expense_qty: 0,
+      expense_sum: 0,
+      receipt_qty: 0,
+      receipt_sum: 0,
+      closing_qty: 100,
+      closing_sum: 10000,
+      avg_daily: 0,
+      summary_line: null,
+    },
+    {
+      report_id: 3,
+      date_from: '2026-12-12',
+      date_to: '2026-12-12',
+      period_days: 1,
+      is_single_day: true,
+      expense_qty: 5,
+      expense_sum: 500,
+      receipt_qty: 10,
+      receipt_sum: 1000,
+      closing_qty: 105,
+      closing_sum: 10500,
+      avg_daily: 5,
+      summary_line: null,
+    },
+    {
+      report_id: 4,
+      date_from: '2026-12-14',
+      date_to: '2026-12-14',
+      period_days: 1,
+      is_single_day: true,
+      expense_qty: 10,
+      expense_sum: 1000,
+      receipt_qty: 0,
+      receipt_sum: 0,
+      closing_qty: 95,
+      closing_sum: 9500,
+      avg_daily: 10,
+      summary_line: null,
+    },
+  ];
+
+  const spark = buildOgfSparkline({ dailyRows, endDateIso: '2026-12-14' });
+  assert.equal([...spark.sparkline].length, 14);
+  assert.equal(spark.missingDays, 11);
+  assert.equal(spark.sparkline, '·········▁·▅·█');
+  assert.deepEqual(spark.multiDayLines, [
+    'за период 01.12–05.12: всего 50, в среднем 10/день',
+  ]);
+
+  const statsCard = formatOgfStatsCardView({
+    meta: {
+      code: 'C001',
+      name: 'Меропенем 1 г',
+      unit: 'фл',
+      category: 'Антибиотики',
+      mnn: 'Меропенем',
+      closing_qty: 95,
+      latest_date_to: '2026-12-14',
+    },
+    windows: [
+      { windowDays: 7, expense_qty: 15, avg_daily: 5, covered_days: 3, supply_days: 19 },
+      { windowDays: 30, expense_qty: 65, avg_daily: 8.125, covered_days: 8, supply_days: 11.7 },
+      { windowDays: 90, expense_qty: 65, avg_daily: 8.125, covered_days: 8, supply_days: 11.7 },
+    ],
+    dailyRows,
+    endDateIso: '2026-12-14',
+    backToPage: 2,
+  });
+  assert.match(statsCard.text, /📊 <b>Меропенем 1 г<\/b>/);
+  assert.match(statsCard.text, /Дни без отчёта: 11/);
+  assert.match(statsCard.text, /за период 01\.12–05\.12: всего 50, в среднем 10\/день/);
+  assert.equal(statsCard.text.includes('5000'), false);
+  assert.equal(statsCard.text.includes('9500'), false);
+
+  // 6. Проверка генерации Excel: листы, закреплённая первая строка, числа как числа, колонки сумм только у админов
+  const userItemXls = await buildOgfItemExcelBuffer({
+    meta: {
+      code: 'C001',
+      name: 'Меропенем',
+      unit: 'фл',
+      category: 'Антибиотики',
+      mnn: 'Меропенем',
+      closing_qty: 95,
+      latest_date_to: '2026-12-14',
+    },
+    dailyRows,
+    isAdmin: false,
+  });
+  const wbUserItem = new ExcelJS.Workbook();
+  await wbUserItem.xlsx.load(userItemXls.buffer as unknown as ArrayBuffer);
+  const wsUserItem = wbUserItem.getWorksheet('Расход по дням')!;
+  assert.ok(wsUserItem);
+  assert.equal(wsUserItem.views[0]?.state, 'frozen');
+  assert.equal(wsUserItem.views[0]?.ySplit, 1);
+  assert.equal(wsUserItem.columnCount, 6);
+  assert.equal(typeof wsUserItem.getRow(2).getCell(3).value, 'number');
+  assert.ok((wsUserItem.getColumn(1).width ?? 0) >= 10);
+
+  const adminItemXls = await buildOgfItemExcelBuffer({
+    meta: {
+      code: 'C001',
+      name: 'Меропенем',
+      unit: 'фл',
+      category: 'Антибиотики',
+      mnn: 'Меропенем',
+      closing_qty: 95,
+      latest_date_to: '2026-12-14',
+    },
+    dailyRows,
+    isAdmin: true,
+  });
+  const wbAdminItem = new ExcelJS.Workbook();
+  await wbAdminItem.xlsx.load(adminItemXls.buffer as unknown as ArrayBuffer);
+  const wsAdminItem = wbAdminItem.getWorksheet('Расход по дням')!;
+  assert.equal(wsAdminItem.columnCount, 9);
+  assert.equal(wsAdminItem.getRow(1).getCell(7).value, 'Сумма расхода');
+
+  const userPeriodXls = await buildOgfPeriodExcelBuffer({
+    items: sampleConsumption,
+    days: 30,
+    sortBy: 's',
+    isAdmin: false,
+  });
+  const wbUserPeriod = new ExcelJS.Workbook();
+  await wbUserPeriod.xlsx.load(userPeriodXls.buffer as unknown as ArrayBuffer);
+  const wsUserPeriod = wbUserPeriod.getWorksheet('Итоги')!;
+  assert.ok(wsUserPeriod);
+  assert.equal(wsUserPeriod.views[0]?.state, 'frozen');
+  assert.equal(wsUserPeriod.columnCount, 9);
+  assert.equal(wsUserPeriod.getRow(2).getCell(1).value, 'C001'); // сортировка по количеству
+
+  const adminPeriodXls = await buildOgfPeriodExcelBuffer({
+    items: sampleConsumption,
+    days: 30,
+    sortBy: 's',
+    isAdmin: true,
+  });
+  const wbAdminPeriod = new ExcelJS.Workbook();
+  await wbAdminPeriod.xlsx.load(adminPeriodXls.buffer as unknown as ArrayBuffer);
+  const wsAdminPeriod = wbAdminPeriod.getWorksheet('Итоги')!;
+  assert.equal(wsAdminPeriod.columnCount, 11);
+  assert.equal(wsAdminPeriod.getRow(2).getCell(1).value, 'C002'); // сортировка по сумме
+});
+
+test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Statistics sparkline & RBAC', async () => {
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.setUserOgfAccess({ telegramId: 5001, ogfAccess: true });
+  await store.upsertUserStatus({
+    telegramId: 5002,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+
+  const states = new Map<
+    number,
+    {
+      telegram_id: number;
+      last_query: string | null;
+      last_page: number;
+      search_mode: 'main' | 'ogf' | 'ogf_stats';
+      ogf_last_query: string | null;
+      ogf_last_page: number;
+      ogf_stats_last_query: string | null;
+      ogf_stats_last_page: number;
+      updated_at: string;
+    }
+  >();
+  let lowDaysSetting = 7;
+  const mainQueries: string[] = [];
+
+  const consumptionItems = Array.from({ length: 12 }, (_, idx) => ({
+    code: `OGF${String(idx + 1).padStart(3, '0')}`,
+    name: idx === 0 ? 'Меропенем 1 г' : `Позиция ОГФ ${idx + 1}`,
+    unit: 'фл',
+    category: idx % 2 === 0 ? 'Антибиотики' : 'Растворы',
+    mnn: idx === 0 ? 'Меропенем' : 'Натрия хлорид',
+    expense_qty: 120 - idx * 5,
+    expense_sum: idx === 11 ? 9_000_000 : (120 - idx * 5) * 1000,
+    closing_qty: (idx + 1) * 5,
+    closing_sum: (idx + 1) * 5000,
+    covered_days: 10,
+    avg_daily: (120 - idx * 5) / 10,
+    supply_days: ((idx + 1) * 5) / ((120 - idx * 5) / 10),
+    report_days: 10,
+    period_from: '2026-12-05',
+    period_to: '2026-12-14',
+  }));
+
+  const statsSearchItems = Array.from({ length: 7 }, (_, idx) => ({
+    code: `ST${idx + 1}`,
+    name: `Нулевой остаток статистика ${idx + 1}`,
+    unit: 'амп',
+    closing_qty: 0,
+    mnn: 'Дексаметазон',
+    is_fuzzy: false,
+    expense_qty: 10,
+    date_from: '2026-12-14',
+    date_to: '2026-12-14',
+  }));
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      now: () => new Date('2026-12-14T10:00:00Z'),
+      search: {
+        async searchItems({ query }) {
+          mainQueries.push(query);
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardRows() {
+          return [];
+        },
+        async getUserState(id) {
+          return states.get(id) ?? null;
+        },
+        async saveUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId) ?? {
+            telegram_id: telegramId,
+            last_query: null,
+            last_page: 1,
+            search_mode: 'main' as const,
+            ogf_last_query: null,
+            ogf_last_page: 1,
+            ogf_stats_last_query: null,
+            ogf_stats_last_page: 1,
+            updated_at: '2026-12-14T00:00:00Z',
+          };
+          cur.last_query = lastQuery;
+          cur.last_page = lastPage ?? 1;
+          cur.search_mode = 'main';
+          states.set(telegramId, cur);
+        },
+        async getLastSync() {
+          return '14.12.2026 08:00';
+        },
+        async getDigestDays() {
+          return 90;
+        },
+      },
+      ogf: {
+        async saveReport() {
+          throw new Error('not used');
+        },
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardEntry() {
+          return null;
+        },
+        async setSearchMode({ telegramId, mode }) {
+          const cur = states.get(telegramId) ?? {
+            telegram_id: telegramId,
+            last_query: null,
+            last_page: 1,
+            search_mode: mode,
+            ogf_last_query: null,
+            ogf_last_page: 1,
+            ogf_stats_last_query: null,
+            ogf_stats_last_page: 1,
+            updated_at: '2026-12-14T00:00:00Z',
+          };
+          cur.search_mode = mode;
+          states.set(telegramId, cur);
+        },
+        async saveOgfUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId)!;
+          cur.ogf_last_query = lastQuery;
+          cur.ogf_last_page = lastPage ?? 1;
+        },
+        async getLowDays() {
+          return lowDaysSetting;
+        },
+        async setLowDays(days) {
+          lowDaysSetting = days;
+        },
+        async getConsumption({ category }) {
+          if (category) {
+            return consumptionItems.filter((i) => i.category === category);
+          }
+          return consumptionItems;
+        },
+        async listCategories() {
+          return ['Антибиотики', 'Растворы'];
+        },
+        async getDaily({ code }) {
+          return [
+            {
+              report_id: 1,
+              date_from: '2026-12-14',
+              date_to: '2026-12-14',
+              period_days: 1,
+              is_single_day: true,
+              expense_qty: code === 'ST1' ? 4 : 12,
+              expense_sum: 4000,
+              receipt_qty: 0,
+              receipt_sum: 0,
+              closing_qty: 0,
+              closing_sum: 0,
+              avg_daily: 4,
+              summary_line: null,
+            },
+          ];
+        },
+        async searchAllItems({ query, limit = 5, offset = 0 }) {
+          if (query === 'точный') {
+            return { items: [statsSearchItems[0]], totalCount: 1, isFuzzy: false };
+          }
+          return {
+            items: statsSearchItems.slice(offset, offset + limit),
+            totalCount: statsSearchItems.length,
+            isFuzzy: false,
+          };
+        },
+        async getStatsItemMeta(code) {
+          return {
+            code,
+            name: 'Меропенем 1 г',
+            unit: 'фл',
+            category: 'Антибиотики',
+            mnn: 'Меропенем',
+            closing_qty: 0,
+            latest_date_to: '2026-12-14',
+          };
+        },
+        async saveOgfStatsUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId) ?? {
+            telegram_id: telegramId,
+            last_query: null,
+            last_page: 1,
+            search_mode: 'ogf_stats' as const,
+            ogf_last_query: null,
+            ogf_last_page: 1,
+            ogf_stats_last_query: null,
+            ogf_stats_last_page: 1,
+            updated_at: '2026-12-14T00:00:00Z',
+          };
+          cur.search_mode = 'ogf_stats';
+          cur.ogf_stats_last_query = lastQuery;
+          cur.ogf_stats_last_page = lastPage ?? 1;
+          states.set(telegramId, cur);
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // 1. Пользователь 5002 без ogf_access блокируется на всех новых callback'ах и /ogf_days
+  for (const cb of ['ogf:menu:low', 'ogft:d:30', 'ogfl:1', 'ogfsp:1', 'ogfsi:ST1', 'ogfsx:ST1']) {
+    calls.length = 0;
+    await bot.handleUpdate(makeCallbackUpdate(800, 5002, cb));
+    assert.match(String(calls.at(-1)?.payload.text), /нет доступа к разделу ОГФ/i);
+  }
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(801, 5001, '/ogf_days 14'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/i);
+
+  // 2. Админ меняет порог /ogf_days 15 (и проверяет валидацию)
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(802, 1001, '/ogf_days 200'));
+  assert.match(String(calls.at(-1)?.payload.text), /от 1 до 90/i);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(803, 1001, '/ogf_days 15'));
+  assert.equal(lowDaysSetting, 15);
+  assert.match(String(calls.at(-1)?.payload.text), /обновлён: 15 дн\./);
+
+  // 3. Топ расходов: период -> категория -> список -> Excel
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(804, 5001, 'ogft:d:30'));
+  const catText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(catText, /Выберите категорию/);
+
+  // Обычный пользователь даже при подмене ":s:" не получает суммы и сортировку по сумме
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(805, 5001, 'ogft:r:30:0:s:1'));
+  const topUserText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(topUserText, /1\. Меропенем 1 г/);
+  assert.equal(topUserText.includes('9 000 000'), false);
+
+  // Админ при ":s:" видит сумму и сортировку по сумме
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(806, 1001, 'ogft:r:30:0:s:1'));
+  const topAdminText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(topAdminText, /1\. Позиция ОГФ 12/);
+  assert.match(topAdminText, /9 000 000/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(807, 5001, 'ogft:xls:30:1:q'));
+  assert.ok(calls.some((c) => c.method === 'sendDocument'));
+
+  // 4. «Скоро закончится» с порогом 15 и пагинацией ogfl:2 (в данных >= 11 позиций с supply_days <= 15)
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(808, 5001, 'ogf:menu:low'));
+  const lowPage1 = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(lowPage1, /запас ≤ 15 дн\./);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(809, 5001, 'ogfl:2'));
+  const lowPage2 = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(lowPage2, /11\./);
+
+  // 5. «Статистика»: режим ogf_stats, поиск нулевых остатков, пагинация, карточка и Excel
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(810, 5001, 'ogf:menu:stats'));
+  assert.equal(states.get(5001)?.search_mode, 'ogf_stats');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(811, 5001, 'дексаметазон'));
+  assert.match(String(calls.at(-1)?.payload.text), /Найдено 7 \(Статистика ОГФ\)/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(812, 5001, 'ogfsp:2'));
+  assert.equal(states.get(5001)?.ogf_stats_last_page, 2);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(813, 5001, 'ogfsi:ST6'));
+  const statsCardEdit = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(statsCardEdit, /Расход за 14 дн\.:/);
+  assert.match(statsCardEdit, /Дни без отчёта:/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(814, 5001, 'ogfsx:ST6'));
+  assert.ok(calls.some((c) => c.method === 'sendDocument'));
+
+  // Точное совпадение 1 позиции -> сразу карточка статистики
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(815, 5001, 'точный'));
+  assert.match(String(calls.at(-1)?.payload.text), /^📊 <b>Меропенем 1 г<\/b>/);
+
+  // 6. Кнопка «🔍 Поиск» сбрасывает search_mode обратно из 'ogf_stats' в 'main'
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(816, 5001, KEYBOARD_BUTTONS.search));
+  assert.equal(states.get(5001)?.search_mode, 'main');
+
+  await bot.handleUpdate(makeMessageUpdate(817, 5001, 'анальгин'));
+  assert.deepEqual(mainQueries, ['анальгин']);
+});
+
 
 
 

@@ -359,20 +359,24 @@ export function registerAccessControl(
       }
       if (existing?.status === 'approved') {
         // Инлайн-кнопки модуля ОГФ доступны только пользователям с ogf_access = true
-        if (
+        const isOgfCallback =
           callbackData.startsWith('ogf:') ||
           callbackData.startsWith('ogfp:') ||
-          callbackData.startsWith('ogfi:')
-        ) {
-          if (!existing.ogf_access) {
-            await ctx
-              .answerCallbackQuery({
-                text: 'У вас нет доступа к разделу ОГФ.',
-                show_alert: true,
-              })
-              .catch(() => {});
-            return;
-          }
+          callbackData.startsWith('ogfi:') ||
+          callbackData.startsWith('ogft:') ||
+          callbackData.startsWith('ogfl:') ||
+          callbackData.startsWith('ogfsp:') ||
+          callbackData.startsWith('ogfsi:') ||
+          callbackData.startsWith('ogfsx:');
+
+        if (isOgfCallback && !existing.ogf_access) {
+          await ctx
+            .answerCallbackQuery({
+              text: 'У вас нет доступа к разделу ОГФ.',
+              show_alert: true,
+            })
+            .catch(() => {});
+          return;
         }
         await next();
         return;

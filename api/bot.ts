@@ -23,12 +23,19 @@ import {
   getExpiringStockRows,
   getMetaValue,
   getOgfCardEntry,
+  getOgfConsumption,
+  getOgfDaily,
+  getOgfLowDays,
+  getOgfStatsItemMeta,
   getStockCardRows,
   getUserState,
+  listOgfCategories,
   replaceStock,
   saveOgfReport,
+  saveOgfStatsUserState,
   saveOgfUserState,
   saveUserState,
+  searchOgfAllItems,
   searchOgfItems,
   searchStockItems,
   setMetaValue,
@@ -51,6 +58,10 @@ import {
   parseSetDaysArg,
 } from '../lib/digest';
 import {
+  buildOgfItemExcelBuffer,
+  buildOgfPeriodExcelBuffer,
+} from '../lib/ogfExcel';
+import {
   formatOgfUploadReport,
   OgfImportError,
   parseOgfXlsxFile,
@@ -58,10 +69,23 @@ import {
 } from '../lib/ogfImport';
 import {
   formatOgfCardView,
+  formatOgfLowStockView,
   formatOgfSearchResultsView,
+  formatOgfStatsCardView,
+  formatOgfTopCategoryView,
+  formatOgfTopPeriodView,
+  formatOgfTopResultsView,
+  OGF_LOW_MAX_DAYS,
+  OGF_LOW_MIN_DAYS,
   OGF_SEARCH_PAGE_SIZE,
+  parseOgfLowDaysArg,
   type OgfCardEntry,
+  type OgfConsumptionItem,
+  type OgfDailyEntry,
   type OgfSearchItemsPage,
+  type OgfStatsItemMeta,
+  type OgfTopSortBy,
+  type OgfWindowSummary,
 } from '../lib/ogfSearch';
 import {
   formatStockUploadReport,
@@ -137,6 +161,28 @@ export interface OgfBotStore {
     lastQuery: string;
     lastPage?: number;
   }): Promise<void>;
+  getLowDays(): Promise<number>;
+  setLowDays(days: number): Promise<void>;
+  getConsumption(params: {
+    days: number | null;
+    category?: string | null;
+  }): Promise<OgfConsumptionItem[]>;
+  listCategories(): Promise<string[]>;
+  getDaily(params: {
+    code: string;
+    days?: number | null;
+  }): Promise<OgfDailyEntry[]>;
+  searchAllItems(params: {
+    query: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<OgfSearchItemsPage>;
+  getStatsItemMeta(code: string): Promise<OgfStatsItemMeta | null>;
+  saveOgfStatsUserState(params: {
+    telegramId: number;
+    lastQuery: string;
+    lastPage?: number;
+  }): Promise<void>;
 }
 
 export interface BotDependencies {
@@ -182,6 +228,14 @@ const defaultOgfStore: OgfBotStore = {
   getCardEntry: (code) => getOgfCardEntry(code),
   setSearchMode: (params) => setUserSearchMode(params),
   saveOgfUserState: (params) => saveOgfUserState(params),
+  getLowDays: () => getOgfLowDays(),
+  setLowDays: (days) => setMetaValue('ogf_low_days', String(days)),
+  getConsumption: (params) => getOgfConsumption(params),
+  listCategories: () => listOgfCategories(),
+  getDaily: (params) => getOgfDaily(params),
+  searchAllItems: (params) => searchOgfAllItems(params),
+  getStatsItemMeta: (code) => getOgfStatsItemMeta(code),
+  saveOgfStatsUserState: (params) => saveOgfStatsUserState(params),
 };
 
 /**
@@ -324,11 +378,14 @@ export function createBot(
     switch (action) {
       case 'search': {
         if (ctx.from) {
-          // Возвращаем режим в основной поиск, если пользователь ранее искал в ОГФ
+          // Возвращаем режим в основной поиск, если пользователь ранее был в поиске ОГФ или статистики ОГФ
           const currentState = await searchStore
             .getUserState(ctx.from.id)
             .catch(() => null);
-          if (currentState?.search_mode === 'ogf') {
+          if (
+            currentState?.search_mode === 'ogf' ||
+            currentState?.search_mode === 'ogf_stats'
+          ) {
             await ogfStore
               .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
               .catch((err) => {
@@ -536,6 +593,30 @@ export function createBot(
     } catch (error) {
       console.error('Ошибка сохранения digest_days (/setdays):', error);
       await ctx.reply('Не удалось сохранить настройку. Попробуйте позже.');
+    }
+  });
+
+  // Команда админа /ogf_days N — настройка порога «Скоро закончится» ОГФ (от 1 до 90 дней)
+  bot.command('ogf_days', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    const days = parseOgfLowDaysArg(ctx.message?.text);
+    if (days === null) {
+      await ctx.reply(
+        `Укажите целое число дней от ${OGF_LOW_MIN_DAYS} до ${OGF_LOW_MAX_DAYS}. Пример: /ogf_days 7`,
+      );
+      return;
+    }
+
+    try {
+      await ogfStore.setLowDays(days);
+      await ctx.reply(`Порог раздела «Скоро закончится» (ОГФ) обновлён: ${days} дн.`);
+    } catch (error) {
+      console.error('Ошибка сохранения ogf_low_days (/ogf_days):', error);
+      await ctx.reply('Не удалось сохранить настройку ОГФ. Попробуйте позже.');
     }
   });
 
@@ -895,8 +976,105 @@ export function createBot(
     }
   });
 
-  // Инлайн-кнопки меню ОГФ: «🔍 Остаток ОГФ», «📈 Топ расходов», «📊 Статистика»
-  bot.callbackQuery(/^ogf:menu:(search|top|stats)$/, async (ctx) => {
+  /**
+   * Загружает статистику по позиции ОГФ (7/30/90 дн. + 14-дневная динамика) и выводит карточку.
+   */
+  async function sendOgfStatsCard(
+    ctx: Context,
+    code: string,
+    backToPage: number | null,
+    mode: 'edit' | 'reply',
+  ): Promise<void> {
+    const [meta, items7, items30, items90, dailyRows] = await Promise.all([
+      ogfStore.getStatsItemMeta(code),
+      ogfStore.getConsumption({ days: 7, category: null }),
+      ogfStore.getConsumption({ days: 30, category: null }),
+      ogfStore.getConsumption({ days: 90, category: null }),
+      ogfStore.getDaily({ code, days: 14 }),
+    ]);
+
+    if (!meta) {
+      if (mode === 'edit') {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Позиция ОГФ не найдена в отчётах.',
+            show_alert: true,
+          })
+          .catch(() => {});
+      } else {
+        await ctx.reply('Позиция ОГФ не найдена в отчётах.');
+      }
+      return;
+    }
+
+    const toWindow = (
+      windowDays: 7 | 30 | 90,
+      list: OgfConsumptionItem[],
+    ): OgfWindowSummary => {
+      const found = list.find((item) => item.code === meta.code);
+      if (!found) {
+        return {
+          windowDays,
+          expense_qty: 0,
+          avg_daily: 0,
+          covered_days: 0,
+          supply_days: null,
+        };
+      }
+      return {
+        windowDays,
+        expense_qty: found.expense_qty,
+        avg_daily: found.avg_daily,
+        covered_days: found.covered_days,
+        supply_days: found.supply_days,
+      };
+    };
+
+    const windows: OgfWindowSummary[] = [
+      toWindow(7, items7),
+      toWindow(30, items30),
+      toWindow(90, items90),
+    ];
+
+    const endDateIso =
+      meta.latest_date_to ??
+      dailyRows.at(-1)?.date_to ??
+      getAlmatyTodayIso(getNow());
+
+    const card = formatOgfStatsCardView({
+      meta,
+      windows,
+      dailyRows,
+      endDateIso,
+      backToPage,
+    });
+
+    if (mode === 'edit') {
+      try {
+        await ctx.editMessageText(card.text, {
+          reply_markup: card.replyMarkup,
+          parse_mode: 'HTML',
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(card.text, {
+            reply_markup: card.replyMarkup,
+            parse_mode: 'HTML',
+          });
+        }
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+    } else {
+      await ctx.reply(card.text, {
+        reply_markup: card.replyMarkup,
+        parse_mode: 'HTML',
+      });
+    }
+  }
+
+  // Инлайн-кнопки меню ОГФ: «🏥 Меню», «🔍 Остаток ОГФ», «📉 Скоро закончится», «📈 Топ расходов», «📊 Статистика»
+  bot.callbackQuery(/^ogf:menu:(home|search|low|top|stats)$/, async (ctx) => {
     if (!ctx.from) {
       return;
     }
@@ -911,9 +1089,106 @@ export function createBot(
     }
 
     const section = ctx.match[1];
-    if (section === 'top' || section === 'stats') {
+
+    if (section === 'home') {
+      const homeText = '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:';
+      const markup = createOgfMenuInlineKeyboard();
+      try {
+        await ctx.editMessageText(homeText, {
+          parse_mode: 'HTML',
+          reply_markup: markup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(homeText, {
+            parse_mode: 'HTML',
+            reply_markup: markup,
+          });
+        }
+      }
       await ctx.answerCallbackQuery().catch(() => {});
-      await ctx.reply('Раздел в разработке.');
+      return;
+    }
+
+    if (section === 'top') {
+      const periodView = formatOgfTopPeriodView();
+      try {
+        await ctx.editMessageText(periodView.text, {
+          parse_mode: 'HTML',
+          reply_markup: periodView.replyMarkup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(periodView.text, {
+            parse_mode: 'HTML',
+            reply_markup: periodView.replyMarkup,
+          });
+        }
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+      return;
+    }
+
+    if (section === 'low') {
+      try {
+        const [items, lowDays] = await Promise.all([
+          ogfStore.getConsumption({ days: 30, category: null }),
+          ogfStore.getLowDays(),
+        ]);
+        const view = formatOgfLowStockView({
+          items,
+          lowDays,
+          page: 1,
+        });
+        try {
+          await ctx.editMessageText(view.text, {
+            parse_mode: 'HTML',
+            reply_markup: view.replyMarkup,
+          });
+        } catch (editError) {
+          const msg = editError instanceof Error ? editError.message : '';
+          if (!/message is not modified/i.test(msg)) {
+            await ctx.reply(view.text, {
+              parse_mode: 'HTML',
+              reply_markup: view.replyMarkup,
+            });
+          }
+        }
+        await ctx.answerCallbackQuery().catch(() => {});
+      } catch (error) {
+        console.error('Ошибка раздела ОГФ «Скоро закончится»:', error);
+        await ctx
+          .answerCallbackQuery({
+            text: 'Не удалось загрузить список позиций ОГФ. Попробуйте позже.',
+            show_alert: true,
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (section === 'stats') {
+      try {
+        await ogfStore.setSearchMode({
+          telegramId: ctx.from.id,
+          mode: 'ogf_stats',
+        });
+        await ctx.answerCallbackQuery().catch(() => {});
+        await ctx.reply(
+          '📊 <b>Статистика позиции ОГФ</b>\nНапишите название препарата, МНН или код (минимум 2 символа).\n\nДля возврата к основному поиску по аптеке нажмите «🔍 Поиск».',
+          { parse_mode: 'HTML' },
+        );
+      } catch (error) {
+        console.error('Ошибка включения режима статистики ОГФ:', error);
+        await ctx
+          .answerCallbackQuery({
+            text: 'Не удалось включить раздел статистики ОГФ. Попробуйте позже.',
+            show_alert: true,
+          })
+          .catch(() => {});
+      }
       return;
     }
 
@@ -929,6 +1204,465 @@ export function createBot(
       await ctx
         .answerCallbackQuery({
           text: 'Не удалось включить поиск ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Топ расходов ОГФ — шаг 2: выбор категории после выбора периода
+  bot.callbackQuery(/^ogft:d:(0|7|30|90)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const days = Number(ctx.match[1]);
+    try {
+      const categories = await ogfStore.listCategories();
+      const catView = formatOgfTopCategoryView({ days, categories });
+      try {
+        await ctx.editMessageText(catView.text, {
+          parse_mode: 'HTML',
+          reply_markup: catView.replyMarkup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(catView.text, {
+            parse_mode: 'HTML',
+            reply_markup: catView.replyMarkup,
+          });
+        }
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка загрузки категорий топа расходов ОГФ:', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось загрузить список категорий ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Топ расходов ОГФ — вывод и пагинация: ogft:r:<days>:<catIdx>:<sort>:<page>
+  bot.callbackQuery(/^ogft:r:(0|7|30|90):(\d+):(q|s):(\d+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const days = Number(ctx.match[1]);
+    const requestedCatIdx = Number(ctx.match[2]);
+    const rawSort = ctx.match[3];
+    const requestedPage = Number(ctx.match[4]);
+
+    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+      await ctx
+        .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
+        .catch(() => {});
+      return;
+    }
+
+    // Сортировка и вывод сумм разрешены только администраторам
+    const isAdmin = config.adminIdSet.has(ctx.from.id);
+    const sortBy: OgfTopSortBy = isAdmin && rawSort === 's' ? 's' : 'q';
+
+    try {
+      let categoryLabel: string | null = null;
+      let effectiveCatIdx = 0;
+      if (requestedCatIdx > 0) {
+        const categories = await ogfStore.listCategories();
+        const found = categories[requestedCatIdx - 1];
+        if (found) {
+          categoryLabel = found;
+          effectiveCatIdx = requestedCatIdx;
+        }
+      }
+
+      const items = await ogfStore.getConsumption({
+        days: days > 0 ? days : null,
+        category: categoryLabel,
+      });
+
+      const view = formatOgfTopResultsView({
+        days,
+        categoryIndex: effectiveCatIdx,
+        categoryLabel,
+        items,
+        page: requestedPage,
+        sortBy,
+        isAdmin,
+      });
+
+      try {
+        await ctx.editMessageText(view.text, {
+          parse_mode: 'HTML',
+          reply_markup: view.replyMarkup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(view.text, {
+            parse_mode: 'HTML',
+            reply_markup: view.replyMarkup,
+          });
+        }
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка формирования топа расходов ОГФ:', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось сформировать топ расходов ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Выгрузка Excel за период из «Топа расходов»: ogft:xls:<days>:<catIdx>:<sort>
+  bot.callbackQuery(/^ogft:xls:(0|7|30|90):(\d+):(q|s)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const days = Number(ctx.match[1]);
+    const requestedCatIdx = Number(ctx.match[2]);
+    const rawSort = ctx.match[3];
+    const isAdmin = config.adminIdSet.has(ctx.from.id);
+    const sortBy: OgfTopSortBy = isAdmin && rawSort === 's' ? 's' : 'q';
+
+    try {
+      let categoryLabel: string | null = null;
+      if (requestedCatIdx > 0) {
+        const categories = await ogfStore.listCategories();
+        categoryLabel = categories[requestedCatIdx - 1] ?? null;
+      }
+
+      const items = await ogfStore.getConsumption({
+        days: days > 0 ? days : null,
+        category: categoryLabel,
+      });
+
+      if (items.length === 0) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Нет данных ОГФ за выбранный период.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const { buffer, filename } = await buildOgfPeriodExcelBuffer({
+        items,
+        days,
+        sortBy,
+        isAdmin,
+      });
+
+      await ctx
+        .answerCallbackQuery({ text: 'Формирую Excel...' })
+        .catch(() => {});
+      await ctx.replyWithDocument(new InputFile(buffer, filename));
+    } catch (error) {
+      console.error('Ошибка выгрузки Excel за период ОГФ:', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось сформировать Excel-файл. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Пагинация раздела «Скоро закончится» (ОГФ): ogfl:<page>
+  bot.callbackQuery(/^ogfl:(\d+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const requestedPage = Number(ctx.match[1]);
+    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+      await ctx
+        .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
+        .catch(() => {});
+      return;
+    }
+
+    try {
+      const [items, lowDays] = await Promise.all([
+        ogfStore.getConsumption({ days: 30, category: null }),
+        ogfStore.getLowDays(),
+      ]);
+
+      const view = formatOgfLowStockView({
+        items,
+        lowDays,
+        page: requestedPage,
+      });
+
+      try {
+        await ctx.editMessageText(view.text, {
+          parse_mode: 'HTML',
+          reply_markup: view.replyMarkup,
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(view.text, {
+            parse_mode: 'HTML',
+            reply_markup: view.replyMarkup,
+          });
+        }
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка пагинации раздела «Скоро закончится» ОГФ:', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось загрузить страницу списка ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Пагинация поиска для «Статистики ОГФ»: ogfsp:<page>
+  bot.callbackQuery(/^ogfsp:(\d+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const requestedPage = Number(ctx.match[1]);
+    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
+      await ctx
+        .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
+        .catch(() => {});
+      return;
+    }
+
+    try {
+      const userState = await searchStore.getUserState(ctx.from.id);
+      const savedQuery = userState?.ogf_stats_last_query?.trim();
+      if (!savedQuery) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'История поиска статистики ОГФ не найдена. Введите новый запрос.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      let actualPage = requestedPage;
+      let pageData = await ogfStore.searchAllItems({
+        query: savedQuery,
+        limit: OGF_SEARCH_PAGE_SIZE,
+        offset: (actualPage - 1) * OGF_SEARCH_PAGE_SIZE,
+      });
+
+      if (pageData.totalCount === 0) {
+        await ogfStore.saveOgfStatsUserState({
+          telegramId: ctx.from.id,
+          lastQuery: savedQuery,
+          lastPage: 1,
+        });
+        const emptyText = `В отчётах ОГФ ничего не найдено по запросу «${savedQuery}».`;
+        await ctx.editMessageText(emptyText).catch(async () => {
+          await ctx.reply(emptyText);
+        });
+        await ctx.answerCallbackQuery().catch(() => {});
+        return;
+      }
+
+      const totalPages = Math.max(
+        1,
+        Math.ceil(pageData.totalCount / OGF_SEARCH_PAGE_SIZE),
+      );
+      if (actualPage > totalPages) {
+        actualPage = totalPages;
+        pageData = await ogfStore.searchAllItems({
+          query: savedQuery,
+          limit: OGF_SEARCH_PAGE_SIZE,
+          offset: (actualPage - 1) * OGF_SEARCH_PAGE_SIZE,
+        });
+      }
+
+      await ogfStore.saveOgfStatsUserState({
+        telegramId: ctx.from.id,
+        lastQuery: savedQuery,
+        lastPage: actualPage,
+      });
+
+      const view = formatOgfSearchResultsView({
+        query: savedQuery,
+        items: pageData.items,
+        page: actualPage,
+        totalCount: pageData.totalCount,
+        isFuzzy: pageData.isFuzzy,
+        callbackPrefix: {
+          page: 'ogfsp',
+          item: 'ogfsi',
+          titleTag: 'Статистика ОГФ',
+        },
+      });
+
+      try {
+        await ctx.editMessageText(view.text, {
+          reply_markup: view.replyMarkup,
+          parse_mode: 'HTML',
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(view.text, {
+            reply_markup: view.replyMarkup,
+            parse_mode: 'HTML',
+          });
+        }
+      }
+
+      await ctx.answerCallbackQuery().catch(() => {});
+    } catch (error) {
+      console.error('Ошибка пагинации поиска статистики ОГФ (ogfsp:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Произошла ошибка при загрузке результатов. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Открытие карточки статистики позиции ОГФ: ogfsi:<code>
+  bot.callbackQuery(/^ogfsi:(.+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const code = ctx.match[1];
+    try {
+      const userState = await searchStore.getUserState(ctx.from.id);
+      const backToPage =
+        userState?.ogf_stats_last_page && userState.ogf_stats_last_page >= 1
+          ? userState.ogf_stats_last_page
+          : 1;
+      await sendOgfStatsCard(ctx, code, backToPage, 'edit');
+    } catch (error) {
+      console.error('Ошибка открытия карточки статистики ОГФ (ogfsi:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось загрузить статистику позиции ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
+    }
+  });
+
+  // Выгрузка Excel из карточки статистики ОГФ («Расход по дням»): ogfsx:<code>
+  bot.callbackQuery(/^ogfsx:(.+)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const code = ctx.match[1];
+    const isAdmin = config.adminIdSet.has(ctx.from.id);
+    try {
+      const [meta, dailyRows] = await Promise.all([
+        ogfStore.getStatsItemMeta(code),
+        ogfStore.getDaily({ code, days: null }),
+      ]);
+
+      if (!meta) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Позиция ОГФ не найдена в отчётах.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      const { buffer, filename } = await buildOgfItemExcelBuffer({
+        meta,
+        dailyRows,
+        isAdmin,
+      });
+
+      await ctx
+        .answerCallbackQuery({ text: 'Формирую Excel...' })
+        .catch(() => {});
+      await ctx.replyWithDocument(new InputFile(buffer, filename));
+    } catch (error) {
+      console.error('Ошибка выгрузки Excel по позиции ОГФ (ogfsx:):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось сформировать Excel-файл. Попробуйте позже.',
           show_alert: true,
         })
         .catch(() => {});
@@ -1218,6 +1952,70 @@ export function createBot(
         console.error('Ошибка поиска по остаткам ОГФ в Supabase:', error);
         await ctx.reply(
           'Произошла ошибка при поиске в базе данных ОГФ. Попробуйте позже.',
+        );
+      }
+      return;
+    }
+
+    if (currentState?.search_mode === 'ogf_stats') {
+      const canUseOgf = await checkUserOgfAccess(ctx);
+      if (!canUseOgf) {
+        await ogfStore
+          .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
+          .catch(() => {});
+        await ctx.reply(
+          'Доступ к разделу ОГФ отозван. Переключаю на обычный поиск.',
+          { reply_markup: createMainKeyboard(false) },
+        );
+        return;
+      }
+
+      try {
+        await ogfStore.saveOgfStatsUserState({
+          telegramId: ctx.from.id,
+          lastQuery: query,
+          lastPage: 1,
+        });
+
+        const pageData = await ogfStore.searchAllItems({
+          query,
+          limit: OGF_SEARCH_PAGE_SIZE,
+          offset: 0,
+        });
+
+        if (pageData.totalCount === 0 || pageData.items.length === 0) {
+          await ctx.reply(
+            `В отчётах ОГФ ничего не найдено по запросу «${query}». Попробуйте часть названия, МНН или код.`,
+          );
+          return;
+        }
+
+        if (!pageData.isFuzzy && pageData.totalCount === 1 && pageData.items.length === 1) {
+          await sendOgfStatsCard(ctx, pageData.items[0].code, null, 'reply');
+          return;
+        }
+
+        const view = formatOgfSearchResultsView({
+          query,
+          items: pageData.items,
+          page: 1,
+          totalCount: pageData.totalCount,
+          isFuzzy: pageData.isFuzzy,
+          callbackPrefix: {
+            page: 'ogfsp',
+            item: 'ogfsi',
+            titleTag: 'Статистика ОГФ',
+          },
+        });
+
+        await ctx.reply(view.text, {
+          reply_markup: view.replyMarkup,
+          parse_mode: 'HTML',
+        });
+      } catch (error) {
+        console.error('Ошибка поиска статистики ОГФ в Supabase:', error);
+        await ctx.reply(
+          'Произошла ошибка при поиске статистики ОГФ. Попробуйте позже.',
         );
       }
       return;

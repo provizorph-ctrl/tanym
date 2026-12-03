@@ -67,7 +67,7 @@ create table if not exists bot_users (
 -- Миграция для существующих таблиц bot_users без колонки ogf_access
 alter table bot_users add column if not exists ogf_access boolean not null default false;
 
--- Таблица состояния последнего поискового запроса пользователя (основного и ОГФ раздельно)
+-- Таблица состояния последнего поискового запроса пользователя (основного, ОГФ и статистики ОГФ раздельно)
 create table if not exists user_state (
   telegram_id bigint primary key,
   last_query text,
@@ -75,6 +75,8 @@ create table if not exists user_state (
   search_mode text not null default 'main',
   ogf_last_query text,
   ogf_last_page integer not null default 1,
+  ogf_stats_last_query text,
+  ogf_stats_last_page integer not null default 1,
   updated_at timestamptz not null default now()
 );
 
@@ -82,6 +84,8 @@ alter table user_state add column if not exists last_page integer not null defau
 alter table user_state add column if not exists search_mode text not null default 'main';
 alter table user_state add column if not exists ogf_last_query text;
 alter table user_state add column if not exists ogf_last_page integer not null default 1;
+alter table user_state add column if not exists ogf_stats_last_query text;
+alter table user_state add column if not exists ogf_stats_last_page integer not null default 1;
 
 -- Включаем Row Level Security (RLS) на всех таблицах без публичных политик.
 -- Доступ с сервера осуществляется только через service_role ключ, который обходит RLS.
@@ -703,6 +707,384 @@ grant execute on function public.ogf_save_report(date, date, text, bigint, jsonb
 
 revoke all on function public.ogf_search_items(text, int, int) from public, anon, authenticated;
 grant execute on function public.ogf_search_items(text, int, int) to service_role;
+
+-- ============================================================================
+-- Модуль ОГФ (этап 2): аналитика расхода, дневная динамика и поиск для статистики
+-- ============================================================================
+
+-- Агрегированный расход по ОГФ за последние days дней (от максимальной date_to; null/<=0 = все отчёты)
+drop function if exists public.ogf_consumption(int, text);
+
+create or replace function public.ogf_consumption(
+  days int default 30,
+  category text default null
+)
+returns table (
+  code text,
+  name text,
+  unit text,
+  category text,
+  mnn text,
+  expense_qty numeric,
+  expense_sum numeric,
+  closing_qty numeric,
+  closing_sum numeric,
+  covered_days int,
+  avg_daily numeric,
+  supply_days numeric,
+  report_days int,
+  period_from date,
+  period_to date
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_max_date_to date;
+  v_cutoff date;
+  v_cat text := nullif(btrim(category), '');
+  v_latest_report_id bigint;
+  v_report_days int := 0;
+  v_period_from date;
+  v_period_to date;
+begin
+  select r.id, r.date_to
+  into v_latest_report_id, v_max_date_to
+  from public.ogf_reports r
+  order by r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+  limit 1;
+
+  if v_max_date_to is null then
+    return;
+  end if;
+
+  if days is not null and days > 0 then
+    v_cutoff := v_max_date_to - (days - 1);
+  end if;
+
+  if v_cat is not null and lower(v_cat) = 'все' then
+    v_cat := null;
+  end if;
+
+  select
+    coalesce(sum((r.date_to - r.date_from + 1)::int), 0)::int,
+    min(r.date_from),
+    max(r.date_to)
+  into v_report_days, v_period_from, v_period_to
+  from public.ogf_reports r
+  where (v_cutoff is null or (r.date_from >= v_cutoff and r.date_to <= v_max_date_to));
+
+  return query
+  with win_reports as (
+    select
+      r.id,
+      r.date_from,
+      r.date_to,
+      (r.date_to - r.date_from + 1)::int as len_days
+    from public.ogf_reports r
+    where (v_cutoff is null or (r.date_from >= v_cutoff and r.date_to <= v_max_date_to))
+  ),
+  agg as (
+    select
+      l.code as item_code,
+      sum(l.expense_qty)::numeric as sum_exp_qty,
+      sum(l.expense_sum)::numeric as sum_exp_sum,
+      sum(wr.len_days)::int as item_covered_days
+    from public.ogf_ledger l
+    join win_reports wr on wr.id = l.report_id
+    group by l.code
+  ),
+  latest_meta as (
+    select distinct on (l.code)
+      l.code as item_code,
+      l.name as item_name,
+      l.unit as item_unit,
+      l.category as item_category,
+      l.mnn as item_mnn
+    from public.ogf_ledger l
+    join win_reports wr on wr.id = l.report_id
+    order by l.code, wr.date_to desc, wr.date_from desc, wr.id desc
+  ),
+  latest_closing as (
+    select
+      l.code as item_code,
+      l.closing_qty as cur_closing_qty,
+      l.closing_sum as cur_closing_sum
+    from public.ogf_ledger l
+    where l.report_id = v_latest_report_id
+  ),
+  combined as (
+    select
+      a.item_code,
+      lm.item_name,
+      lm.item_unit,
+      lm.item_category,
+      lm.item_mnn,
+      a.sum_exp_qty,
+      a.sum_exp_sum,
+      coalesce(lc.cur_closing_qty, 0)::numeric as cur_closing_qty,
+      coalesce(lc.cur_closing_sum, 0)::numeric as cur_closing_sum,
+      a.item_covered_days,
+      case
+        when a.item_covered_days > 0 then (a.sum_exp_qty / a.item_covered_days)::numeric
+        else 0::numeric
+      end as calc_avg_daily
+    from agg a
+    join latest_meta lm on lm.item_code = a.item_code
+    left join latest_closing lc on lc.item_code = a.item_code
+    where (
+      v_cat is null
+      or lower(btrim(coalesce(lm.item_category, ''))) = lower(v_cat)
+    )
+  )
+  select
+    c.item_code,
+    c.item_name,
+    c.item_unit,
+    c.item_category,
+    c.item_mnn,
+    c.sum_exp_qty,
+    c.sum_exp_sum,
+    c.cur_closing_qty,
+    c.cur_closing_sum,
+    c.item_covered_days,
+    c.calc_avg_daily,
+    case
+      when c.calc_avg_daily > 0 then (c.cur_closing_qty / c.calc_avg_daily)::numeric
+      else null::numeric
+    end as calc_supply_days,
+    v_report_days,
+    v_period_from,
+    v_period_to
+  from combined c
+  order by c.sum_exp_qty desc, c.item_name asc;
+end;
+$$;
+
+-- Динамика расхода по позиции ОГФ (однодневные и многодневные отчёты)
+drop function if exists public.ogf_daily(text, int);
+
+create or replace function public.ogf_daily(
+  code text,
+  days int default null
+)
+returns table (
+  report_id bigint,
+  date_from date,
+  date_to date,
+  period_days int,
+  is_single_day boolean,
+  expense_qty numeric,
+  expense_sum numeric,
+  receipt_qty numeric,
+  receipt_sum numeric,
+  closing_qty numeric,
+  closing_sum numeric,
+  avg_daily numeric,
+  summary_line text
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_code text := nullif(btrim(code), '');
+  v_max_date_to date;
+  v_cutoff date;
+begin
+  if v_code is null then
+    return;
+  end if;
+
+  if days is not null and days > 0 then
+    select max(r.date_to) into v_max_date_to from public.ogf_reports r;
+    if v_max_date_to is null then
+      return;
+    end if;
+    v_cutoff := v_max_date_to - (days - 1);
+  end if;
+
+  return query
+  select
+    r.id,
+    r.date_from,
+    r.date_to,
+    (r.date_to - r.date_from + 1)::int as p_days,
+    (r.date_from = r.date_to) as single_day,
+    l.expense_qty,
+    l.expense_sum,
+    l.receipt_qty,
+    l.receipt_sum,
+    l.closing_qty,
+    l.closing_sum,
+    (l.expense_qty / (r.date_to - r.date_from + 1))::numeric as calc_avg_daily,
+    case
+      when r.date_from = r.date_to then null::text
+      else
+        'за период ' ||
+        to_char(r.date_from, 'DD.MM') || '–' || to_char(r.date_to, 'DD.MM') ||
+        ': всего ' ||
+        coalesce(nullif(regexp_replace(round(l.expense_qty, 3)::text, '(\.\d*?[1-9])0+$|\.0+$', '\1'), ''), '0') ||
+        ', в среднем ' ||
+        coalesce(nullif(regexp_replace(round(l.expense_qty / (r.date_to - r.date_from + 1), 2)::text, '(\.\d*?[1-9])0+$|\.0+$', '\1'), ''), '0') ||
+        '/день'
+    end as summary_line
+  from public.ogf_ledger l
+  join public.ogf_reports r on r.id = l.report_id
+  where l.code = v_code
+    and (v_cutoff is null or (r.date_from >= v_cutoff and r.date_to <= v_max_date_to))
+  order by r.date_from asc, r.date_to asc, r.id asc;
+end;
+$$;
+
+-- Поиск по всем загруженным позициям ОГФ (включая позиции с нулевым остатком) для раздела «Статистика»
+drop function if exists public.ogf_search_all_items(text, int, int);
+
+create or replace function public.ogf_search_all_items(
+  q text,
+  lim int default 5,
+  off int default 0
+)
+returns table (
+  code text,
+  name text,
+  unit text,
+  closing_qty numeric,
+  mnn text,
+  is_fuzzy boolean,
+  total_count bigint
+)
+language plpgsql
+stable
+security definer
+set search_path = public, extensions
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_nq text := public.norm_text(q);
+  v_tokens text[];
+  v_lim int := greatest(1, least(coalesce(lim, 5), 50));
+  v_off int := greatest(0, coalesce(off, 0));
+  v_latest_report_id bigint;
+begin
+  if length(v_nq) < 2 then
+    return;
+  end if;
+
+  select r.id
+  into v_latest_report_id
+  from public.ogf_reports r
+  order by r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+  limit 1;
+
+  if v_latest_report_id is null then
+    return;
+  end if;
+
+  v_tokens := string_to_array(v_nq, ' ');
+
+  return query
+  with latest_items as (
+    select distinct on (l.code)
+      l.code,
+      l.name,
+      l.unit,
+      l.mnn
+    from public.ogf_ledger l
+    join public.ogf_reports r on r.id = l.report_id
+    order by l.code, r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+  ),
+  latest_closing as (
+    select l.code, l.closing_qty
+    from public.ogf_ledger l
+    where l.report_id = v_latest_report_id
+  ),
+  base as (
+    select
+      li.code,
+      li.name,
+      li.unit,
+      coalesce(lc.closing_qty, 0)::numeric as closing_qty,
+      li.mnn,
+      public.norm_text(li.name) as nn,
+      public.norm_text(li.mnn) as mn,
+      public.norm_text(li.code) as kn,
+      public.norm_text(li.name) || ' ' || public.norm_text(li.mnn) || ' ' || public.norm_text(li.code) as hay
+    from latest_items li
+    left join latest_closing lc on lc.code = li.code
+  ),
+  exact as (
+    select b.code
+    from base b
+    where not exists (
+      select 1
+      from unnest(v_tokens) as t
+      where t <> '' and position(t in b.hay) = 0
+    )
+  ),
+  fuzzy as (
+    select b.code
+    from base b
+    where not exists (select 1 from exact)
+      and (
+        word_similarity(v_nq, b.nn) >= 0.55
+        or (b.mn <> '' and word_similarity(v_nq, b.mn) >= 0.55)
+      )
+  ),
+  picked as (
+    select e.code, false as fz from exact e
+    union all
+    select f.code, true as fz from fuzzy f
+  ),
+  ranked as (
+    select
+      b.code as out_code,
+      b.name as out_name,
+      b.unit as out_unit,
+      b.closing_qty as out_closing_qty,
+      b.mnn as out_mnn,
+      p.fz as out_is_fuzzy,
+      case
+        when b.kn <> '' and b.kn = v_nq then 0
+        when (b.nn <> '' and left(b.nn, length(v_nq)) = v_nq)
+          or (b.mn <> '' and left(b.mn, length(v_nq)) = v_nq) then 1
+        else 2
+      end as rnk,
+      greatest(word_similarity(v_nq, b.nn), word_similarity(v_nq, b.mn)) as sim
+    from base b
+    join picked p on p.code = b.code
+  )
+  select
+    r.out_code,
+    r.out_name,
+    r.out_unit,
+    r.out_closing_qty,
+    r.out_mnn,
+    r.out_is_fuzzy,
+    count(*) over() as out_total_count
+  from ranked r
+  order by r.rnk asc, r.sim desc, r.out_name asc
+  limit v_lim
+  offset v_off;
+end;
+$$;
+
+revoke all on function public.ogf_consumption(int, text) from public, anon, authenticated;
+grant execute on function public.ogf_consumption(int, text) to service_role;
+
+revoke all on function public.ogf_daily(text, int) from public, anon, authenticated;
+grant execute on function public.ogf_daily(text, int) to service_role;
+
+revoke all on function public.ogf_search_all_items(text, int, int) from public, anon, authenticated;
+grant execute on function public.ogf_search_all_items(text, int, int) to service_role;
 
 -- Обновляем кэш схемы PostgREST, чтобы новые таблицы, колонки и RPC сразу стали доступны API
 notify pgrst, 'reload schema';

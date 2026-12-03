@@ -51,6 +51,7 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'digest_test', description: 'Тест утренней рассылки для админа' },
   { command: 'ogf_grant', description: 'Выдать доступ к ОГФ по ID' },
   { command: 'ogf_revoke', description: 'Отозвать доступ к ОГФ по ID' },
+  { command: 'ogf_days', description: 'Порог «Скоро закончится» ОГФ (1–90 дн.)' },
   { command: 'undo', description: 'Откатить остатки к резервной копии' },
   { command: 'refresh', description: 'Обновить оформление и команды бота' },
 ];
@@ -173,6 +174,7 @@ export function createMainKeyboard(includeOgf = false): Keyboard {
 export function createOgfMenuInlineKeyboard(): InlineKeyboard {
   return new InlineKeyboard()
     .text('🔍 Остаток ОГФ', 'ogf:menu:search')
+    .text('📉 Скоро закончится', 'ogf:menu:low')
     .row()
     .text('📈 Топ расходов', 'ogf:menu:top')
     .text('📊 Статистика', 'ogf:menu:stats');
@@ -218,7 +220,9 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
   ];
 
   if (hasOgfAccess) {
-    lines.push('• Склад ОГФ — кнопка «🏥 ОГФ» (остатки, расход и карточка позиций).');
+    lines.push(
+      '• Склад ОГФ — кнопка «🏥 ОГФ» (остатки, топ расходов, скоро закончится, статистика и Excel).',
+    );
   }
 
   if (isAdmin) {
@@ -231,6 +235,7 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
       '• /unblock ID — разблокировать и одобрить пользователя по Telegram ID',
       '• /ogf_grant ID — выдать доступ к модулю ОГФ',
       '• /ogf_revoke ID — отозвать доступ к модулю ОГФ',
+      '• /ogf_days N — задать порог «Скоро закончится» ОГФ (от 1 до 90 дней)',
       '• /setdays N — задать порог сроков годности (от 7 до 365 дней)',
       '• /digest_test — отправить тестовый отчёт рассылки только себе',
       '• /undo — откатить остатки к резервной копии (повторно — вернуть обратно)',

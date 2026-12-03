@@ -1,7 +1,17 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getConfig } from './config';
 import type { OgfLedgerRowInput } from './ogfImport';
-import type { OgfCardEntry, OgfSearchItemsPage, OgfSearchItemSummary } from './ogfSearch';
+import {
+  OGF_LOW_DEFAULT_DAYS,
+  OGF_LOW_MAX_DAYS,
+  OGF_LOW_MIN_DAYS,
+  type OgfCardEntry,
+  type OgfConsumptionItem,
+  type OgfDailyEntry,
+  type OgfSearchItemsPage,
+  type OgfSearchItemSummary,
+  type OgfStatsItemMeta,
+} from './ogfSearch';
 import type { StockRowInput } from './stockImport';
 
 /**
@@ -103,9 +113,9 @@ export interface StockSeriesEntry {
 }
 
 /**
- * Активный режим текстового поиска пользователя (основной склад или склад ОГФ).
+ * Активный режим текстового поиска пользователя (основной склад, остатки ОГФ или статистика ОГФ).
  */
-export type UserSearchMode = 'main' | 'ogf';
+export type UserSearchMode = 'main' | 'ogf' | 'ogf_stats';
 
 /**
  * Состояние последнего поиска пользователя в таблице user_state.
@@ -117,6 +127,8 @@ export interface UserSearchState {
   search_mode?: UserSearchMode;
   ogf_last_query?: string | null;
   ogf_last_page?: number;
+  ogf_stats_last_query?: string | null;
+  ogf_stats_last_page?: number;
   updated_at: string;
 }
 
@@ -510,7 +522,7 @@ export function formatSafeDbErrorForAdmin(
   const shortReason = raw.length > 350 ? `${raw.slice(0, 347)}...` : raw;
 
   if (
-    /PGRST202|Could not find the function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items)|function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items).*? does not exist/i.test(
+    /PGRST202|Could not find the function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items|ogf_consumption|ogf_daily|ogf_search_all_items)|function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items|ogf_consumption|ogf_daily|ogf_search_all_items).*? does not exist/i.test(
       raw,
     )
   ) {
@@ -622,7 +634,7 @@ export async function getUserState(
   const { data, error } = await db
     .from('user_state')
     .select(
-      'telegram_id, last_query, last_page, search_mode, ogf_last_query, ogf_last_page, updated_at',
+      'telegram_id, last_query, last_page, search_mode, ogf_last_query, ogf_last_page, ogf_stats_last_query, ogf_stats_last_page, updated_at',
     )
     .eq('telegram_id', telegramId)
     .maybeSingle();
@@ -636,13 +648,24 @@ export async function getUserState(
   }
 
   const row = data as Record<string, unknown>;
+  let searchMode: UserSearchMode = 'main';
+  if (row.search_mode === 'ogf') {
+    searchMode = 'ogf';
+  } else if (row.search_mode === 'ogf_stats') {
+    searchMode = 'ogf_stats';
+  }
+
   return {
     telegram_id: Number(row.telegram_id),
     last_query: row.last_query ? String(row.last_query) : null,
     last_page: Math.max(1, Number(row.last_page) || 1),
-    search_mode: row.search_mode === 'ogf' ? 'ogf' : 'main',
+    search_mode: searchMode,
     ogf_last_query: row.ogf_last_query ? String(row.ogf_last_query) : null,
     ogf_last_page: Math.max(1, Number(row.ogf_last_page) || 1),
+    ogf_stats_last_query: row.ogf_stats_last_query
+      ? String(row.ogf_stats_last_query)
+      : null,
+    ogf_stats_last_page: Math.max(1, Number(row.ogf_stats_last_page) || 1),
     updated_at: String(row.updated_at ?? ''),
   };
 }
@@ -676,7 +699,7 @@ export async function saveUserState(
 }
 
 /**
- * Переключает режим текстового поиска пользователя (main или ogf), не затрагивая сохранённые запросы.
+ * Переключает режим текстового поиска пользователя (main, ogf или ogf_stats), не затрагивая сохранённые запросы.
  */
 export async function setUserSearchMode(
   params: {
@@ -724,6 +747,34 @@ export async function saveOgfUserState(
 
   if (error) {
     throw formatDbError('Ошибка записи ОГФ-состояния в user_state', error);
+  }
+}
+
+/**
+ * Сохраняет или обновляет последний поисковый запрос и страницу раздела «Статистика» ОГФ в user_state.
+ */
+export async function saveOgfStatsUserState(
+  params: {
+    telegramId: number;
+    lastQuery: string;
+    lastPage?: number;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  const safePage = Math.max(1, Math.floor(params.lastPage ?? 1));
+  const { error } = await db.from('user_state').upsert(
+    {
+      telegram_id: params.telegramId,
+      search_mode: 'ogf_stats',
+      ogf_stats_last_query: params.lastQuery,
+      ogf_stats_last_page: safePage,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'telegram_id' },
+  );
+
+  if (error) {
+    throw formatDbError('Ошибка записи состояния статистики ОГФ в user_state', error);
   }
 }
 
@@ -1122,6 +1173,337 @@ export async function getOgfCardEntry(
     date_to: String(row.date_to ?? ''),
   };
 }
+
+/**
+ * Читает порог «Скоро закончится» для ОГФ (meta.ogf_low_days), по умолчанию 7 дней.
+ */
+export async function getOgfLowDays(
+  db: SupabaseClient = getDb(),
+): Promise<number> {
+  const raw = await getMetaValue('ogf_low_days', db);
+  if (!raw) {
+    return OGF_LOW_DEFAULT_DAYS;
+  }
+  const parsed = Number(raw.trim());
+  if (
+    !Number.isFinite(parsed) ||
+    parsed < OGF_LOW_MIN_DAYS ||
+    parsed > OGF_LOW_MAX_DAYS
+  ) {
+    return OGF_LOW_DEFAULT_DAYS;
+  }
+  return Math.floor(parsed);
+}
+
+/**
+ * Возвращает агрегированный расход по ОГФ за окно дней через RPC ogf_consumption.
+ */
+export async function getOgfConsumption(
+  params: {
+    days: number | null;
+    category?: string | null;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<OgfConsumptionItem[]> {
+  const batchSize = 1000;
+  const result: OgfConsumptionItem[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .rpc('ogf_consumption', {
+        days: params.days,
+        category: params.category ?? null,
+      })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка ogf_consumption', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      result.push({
+        code: String(row.code ?? ''),
+        name: String(row.name ?? ''),
+        unit: String(row.unit ?? ''),
+        category: row.category ? String(row.category) : null,
+        mnn: row.mnn ? String(row.mnn) : null,
+        expense_qty: Number(row.expense_qty) || 0,
+        expense_sum: Number(row.expense_sum) || 0,
+        closing_qty: Number(row.closing_qty) || 0,
+        closing_sum: Number(row.closing_sum) || 0,
+        covered_days: Number(row.covered_days) || 0,
+        avg_daily: Number(row.avg_daily) || 0,
+        supply_days:
+          row.supply_days === null || row.supply_days === undefined
+            ? null
+            : Number(row.supply_days),
+        report_days: Number(row.report_days) || 0,
+        period_from: row.period_from ? String(row.period_from) : null,
+        period_to: row.period_to ? String(row.period_to) : null,
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return result;
+}
+
+/**
+ * Возвращает список уникальных категорий из загруженных отчётов ОГФ (ogf_ledger.category).
+ */
+export async function listOgfCategories(
+  db: SupabaseClient = getDb(),
+): Promise<string[]> {
+  const items = await getOgfConsumption({ days: null, category: null }, db);
+  const categories = new Set<string>();
+  for (const item of items) {
+    const clean = item.category?.trim();
+    if (clean) {
+      categories.add(clean);
+    }
+  }
+  return Array.from(categories).sort((a, b) => a.localeCompare(b, 'ru'));
+}
+
+/**
+ * Возвращает дневную и периодную динамику расхода по коду через RPC ogf_daily.
+ */
+export async function getOgfDaily(
+  params: {
+    code: string;
+    days?: number | null;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<OgfDailyEntry[]> {
+  const batchSize = 1000;
+  const result: OgfDailyEntry[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .rpc('ogf_daily', {
+        code: params.code,
+        days: params.days ?? null,
+      })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка ogf_daily', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      result.push({
+        report_id: Number(row.report_id) || 0,
+        date_from: String(row.date_from ?? ''),
+        date_to: String(row.date_to ?? ''),
+        period_days: Math.max(1, Number(row.period_days) || 1),
+        is_single_day: Boolean(row.is_single_day),
+        expense_qty: Number(row.expense_qty) || 0,
+        expense_sum: Number(row.expense_sum) || 0,
+        receipt_qty: Number(row.receipt_qty) || 0,
+        receipt_sum: Number(row.receipt_sum) || 0,
+        closing_qty: Number(row.closing_qty) || 0,
+        closing_sum: Number(row.closing_sum) || 0,
+        avg_daily: Number(row.avg_daily) || 0,
+        summary_line: row.summary_line ? String(row.summary_line) : null,
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return result;
+}
+
+/**
+ * Поиск по всем загруженным позициям ОГФ (включая нулевые текущие остатки) для раздела «Статистика».
+ */
+export async function searchOgfAllItems(
+  params: {
+    query: string;
+    limit?: number;
+    offset?: number;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<OgfSearchItemsPage> {
+  const lim = params.limit ?? 5;
+  const off = params.offset ?? 0;
+
+  const { data, error } = await db.rpc('ogf_search_all_items', {
+    q: params.query,
+    lim,
+    off,
+  });
+
+  if (error) {
+    throw formatDbError('Ошибка ogf_search_all_items', error);
+  }
+
+  const rows = (data ?? []) as Array<{
+    code: string;
+    name: string;
+    unit: string;
+    closing_qty: number | string;
+    mnn: string | null;
+    is_fuzzy?: boolean;
+    total_count: number | string;
+  }>;
+
+  if (rows.length === 0) {
+    return { items: [], totalCount: 0, isFuzzy: false };
+  }
+
+  const totalCount = Number(rows[0].total_count) || 0;
+  const isFuzzy = rows.some((row) => Boolean(row.is_fuzzy));
+
+  // Подтягиваем расход и границы последнего отчёта только для найденных кодов
+  const { data: latestReport, error: latestErr } = await db
+    .from('ogf_reports')
+    .select('id, date_from, date_to')
+    .order('date_to', { ascending: false })
+    .order('date_from', { ascending: false })
+    .order('uploaded_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (latestErr) {
+    throw formatDbError('Ошибка чтения последнего отчёта ogf_reports', latestErr);
+  }
+
+  const expenseByCode = new Map<string, number>();
+  let latestDateFrom: string | null = null;
+  let latestDateTo: string | null = null;
+
+  if (latestReport) {
+    const rep = latestReport as { id: number; date_from: string; date_to: string };
+    latestDateFrom = rep.date_from;
+    latestDateTo = rep.date_to;
+    const codes = rows.map((r) => r.code);
+
+    const { data: ledgerExtra, error: ledgerErr } = await db
+      .from('ogf_ledger')
+      .select('code, expense_qty')
+      .eq('report_id', rep.id)
+      .in('code', codes);
+
+    if (ledgerErr) {
+      throw formatDbError('Ошибка чтения расхода ogf_ledger', ledgerErr);
+    }
+
+    for (const row of (ledgerExtra ?? []) as Array<Record<string, unknown>>) {
+      const code = String(row.code ?? '');
+      if (code) {
+        expenseByCode.set(code, Number(row.expense_qty) || 0);
+      }
+    }
+  }
+
+  const items: OgfSearchItemSummary[] = rows.map((row) => ({
+    code: row.code,
+    name: row.name,
+    unit: row.unit,
+    closing_qty: Number(row.closing_qty) || 0,
+    mnn: row.mnn ?? null,
+    is_fuzzy: Boolean(row.is_fuzzy),
+    expense_qty: expenseByCode.get(row.code) ?? 0,
+    date_from: latestDateFrom,
+    date_to: latestDateTo,
+  }));
+
+  return { items, totalCount, isFuzzy };
+}
+
+/**
+ * Возвращает реквизиты позиции для карточки статистики ОГФ (без цен и сумм).
+ */
+export async function getOgfStatsItemMeta(
+  code: string,
+  db: SupabaseClient = getDb(),
+): Promise<OgfStatsItemMeta | null> {
+  const { data: latestReport, error: repErr } = await db
+    .from('ogf_reports')
+    .select('id, date_to')
+    .order('date_to', { ascending: false })
+    .order('date_from', { ascending: false })
+    .order('uploaded_at', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (repErr) {
+    throw formatDbError('Ошибка чтения ogf_reports', repErr);
+  }
+  if (!latestReport) {
+    return null;
+  }
+
+  const globalLatest = latestReport as { id: number; date_to: string };
+
+  const { data: ledgerRows, error: ledErr } = await db
+    .from('ogf_ledger')
+    .select(
+      'report_id, code, name, unit, category, mnn, closing_qty, ogf_reports!inner(date_to, date_from, uploaded_at)',
+    )
+    .eq('code', code)
+    .order('report_id', { ascending: false })
+    .limit(50);
+
+  if (ledErr) {
+    throw formatDbError('Ошибка чтения ogf_ledger для статистики', ledErr);
+  }
+
+  const rows = (ledgerRows ?? []) as Array<Record<string, unknown>>;
+  if (rows.length === 0) {
+    return null;
+  }
+
+  rows.sort((a, b) => {
+    const repA = a.ogf_reports as {
+      date_to?: string;
+      date_from?: string;
+      uploaded_at?: string;
+    };
+    const repB = b.ogf_reports as {
+      date_to?: string;
+      date_from?: string;
+      uploaded_at?: string;
+    };
+    const dTo = String(repB?.date_to ?? '').localeCompare(String(repA?.date_to ?? ''));
+    if (dTo !== 0) return dTo;
+    const dFrom = String(repB?.date_from ?? '').localeCompare(
+      String(repA?.date_from ?? ''),
+    );
+    if (dFrom !== 0) return dFrom;
+    return Number(b.report_id ?? 0) - Number(a.report_id ?? 0);
+  });
+
+  const latestForItem = rows[0];
+  const rowInGlobalLatest = rows.find(
+    (r) => Number(r.report_id) === globalLatest.id,
+  );
+
+  return {
+    code: String(latestForItem.code ?? ''),
+    name: String(latestForItem.name ?? ''),
+    unit: String(latestForItem.unit ?? ''),
+    category: latestForItem.category ? String(latestForItem.category) : null,
+    mnn: latestForItem.mnn ? String(latestForItem.mnn) : null,
+    closing_qty: rowInGlobalLatest ? Number(rowInGlobalLatest.closing_qty) || 0 : 0,
+    latest_date_to: globalLatest.date_to,
+  };
+}
+
 
 
 
