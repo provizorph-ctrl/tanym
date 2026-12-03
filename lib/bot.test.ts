@@ -2847,6 +2847,88 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
   assert.match(String(calls.at(-1)?.payload.text), /отозван/i);
 });
 
+test('parseOgfXlsxFile handles 1C .xlsx with unprefixed drawings (ExcelJS anchors bug) and rejects binary .xls', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const JSZip = (await import('jszip')).default;
+  const { parseOgfXlsxFile, OgfImportError } = await import('./ogfImport');
+
+  // Сначала собираем валидный .xlsx с данными ОГФ через ExcelJS
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Лист1');
+  ws.getCell('A2').value = 'Материальная ведомость  за 03.12.2026 - 03.12.2026';
+  ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  const h = ws.getRow(6);
+  h.getCell(2).value = 'Номенклатура';
+  h.getCell(6).value = 'Код';
+  h.getCell(7).value = 'Ед.изм.';
+  h.getCell(11).value = 'Начальный остаток';
+  h.getCell(13).value = 'Итого приход';
+  h.getCell(15).value = 'Итого расход';
+  h.getCell(18).value = 'Конечный остаток';
+  const sh = ws.getRow(7);
+  sh.getCell(11).value = 'Количество';
+  sh.getCell(12).value = 'Сумма';
+  sh.getCell(13).value = 'Количество';
+  sh.getCell(14).value = 'Сумма';
+  sh.getCell(15).value = 'Количество';
+  sh.getCell(16).value = 'Сумма';
+  sh.getCell(18).value = 'Количество';
+  sh.getCell(19).value = 'Сумма';
+  const d = ws.getRow(8);
+  d.getCell(2).value = 'Натрия хлорид 0,9% 200 мл';
+  d.getCell(6).value = '0000123';
+  d.getCell(7).value = 'фл';
+  d.getCell(11).value = 50;
+  d.getCell(12).value = 5000;
+  d.getCell(13).value = 10;
+  d.getCell(14).value = 1000;
+  d.getCell(15).value = 5;
+  d.getCell(16).value = 500;
+  d.getCell(18).value = 55;
+  d.getCell(19).value = 5500;
+
+  const baseBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+  // Инжектируем характерный для 1С drawing1.xml без префикса xdr (<wsDr xmlns=...>) + регистр Sheet1.xml,
+  // на котором чистый ExcelJS падает с "Cannot read properties of undefined (reading 'anchors')"
+  const zip = await JSZip.loadAsync(baseBuf);
+  const origSheetXml = await zip.file('xl/worksheets/sheet1.xml')!.async('string');
+  zip.remove('xl/worksheets/sheet1.xml');
+  zip.file(
+    'xl/worksheets/Sheet1.xml',
+    origSheetXml.replace(
+      '</worksheet>',
+      '<drawing r:id="rId99"/></worksheet>',
+    ),
+  );
+  zip.file(
+    'xl/worksheets/_rels/Sheet1.xml.rels',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId99" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>',
+  );
+  zip.file(
+    'xl/drawings/drawing1.xml',
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><wsDr xmlns="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>',
+  );
+  const corrupted1cStyleBuf = await zip.generateAsync({ type: 'nodebuffer' });
+
+  // Убеждаемся, что наш парсер успешно обходит баг ExcelJS с anchors и корректно читает все строки
+  const report = await parseOgfXlsxFile(corrupted1cStyleBuf, 'Отделение ОГФ');
+  assert.equal(report.dateFrom, '2026-12-03');
+  assert.equal(report.dateTo, '2026-12-03');
+  assert.equal(report.itemsCount, 1);
+  assert.equal(report.rows[0].code, '0000123');
+  assert.equal(report.rows[0].closing_qty, 55);
+
+  // Старый бинарный .xls (OLE2) отклоняется с понятной подсказкой
+  const xlsFakeBuffer = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+  await assert.rejects(
+    () => parseOgfXlsxFile(xlsFakeBuffer, 'Отделение ОГФ'),
+    (err: unknown) =>
+      err instanceof OgfImportError && /\.xls/i.test(err.message) && /\.xlsx/i.test(err.message),
+  );
+});
+
+
 
 
 

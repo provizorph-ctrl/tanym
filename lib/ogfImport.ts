@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import { collapseWhitespace, parseLocalizedNumber } from './stockImport';
 
 /**
@@ -473,6 +474,175 @@ function detectOgfTableStructure(
   );
 }
 
+const IGNORED_OOXML_ENTRY_RE =
+  /^xl\/(?:drawings|media|charts|embeddings|tables|threadedcomments|richdata|ctrlprops|activex|customxml)\/|^xl\/comments\d*\.xml$|^docprops\//i;
+
+/**
+ * Проверяет сигнатуру файла, чтобы отделить бинарный .xls и HTML/XML от реального .xlsx (ZIP).
+ */
+function assertSupportedXlsxSignature(buffer: Buffer): void {
+  if (
+    buffer.length >= 4 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0
+  ) {
+    throw new OgfImportError(
+      'Файл сохранён в старом бинарном формате .xls (Excel 97–2003). Пересохраните его в 1С или Excel в формате .xlsx и загрузите снова.',
+    );
+  }
+  if (buffer.length < 4 || buffer[0] !== 0x50 || buffer[1] !== 0x4b) {
+    throw new OgfImportError(
+      'Файл не является корректным .xlsx-архивом (возможно, это .xls, XML или HTML-таблица). Сохраните файл в формате .xlsx и загрузите снова.',
+    );
+  }
+}
+
+/**
+ * Нормализует имена стандартных частей OOXML, чувствительные к регистру в ExcelJS.
+ */
+function normalizeOoxmlEntryPath(rawPath: string): string {
+  const clean = rawPath.replace(/^\/+/, '');
+  if (/^xl\/workbook\.xml$/i.test(clean)) return 'xl/workbook.xml';
+  if (/^xl\/_rels\/workbook\.xml\.rels$/i.test(clean)) return 'xl/_rels/workbook.xml.rels';
+  if (/^xl\/sharedstrings\.xml$/i.test(clean)) return 'xl/sharedStrings.xml';
+  if (/^xl\/styles\.xml$/i.test(clean)) return 'xl/styles.xml';
+  const sheetMatch = /^xl\/worksheets\/sheet(\d+)\.xml$/i.exec(clean);
+  if (sheetMatch) return `xl/worksheets/sheet${sheetMatch[1]}.xml`;
+  const sheetRelMatch = /^xl\/worksheets\/_rels\/sheet(\d+)\.xml\.rels$/i.exec(clean);
+  if (sheetRelMatch) return `xl/worksheets/_rels/sheet${sheetRelMatch[1]}.xml.rels`;
+  return clean;
+}
+
+/**
+ * Удаляет из XML листа ссылки на drawings/VML/комментарии/таблицы/гиперссылки,
+ * которые не нужны для импорта остатков, но вызывают падения ExcelJS (например, `anchors`) на файлах 1С.
+ */
+function sanitizeWorksheetXml(xml: string): string {
+  return xml
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?drawing\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?drawing>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?legacyDrawing\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?legacyDrawing>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?legacyDrawingHF\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?legacyDrawingHF>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?picture\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?picture>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?tableParts\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?tableParts>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?hyperlinks\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?hyperlinks>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?oleObjects\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?oleObjects>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?controls\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?controls>)/gi, '')
+    .replace(/<(?:[a-zA-Z0-9_-]+:)?conditionalFormatting\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?conditionalFormatting>)/gi, '');
+}
+
+/**
+ * Удаляет из .rels листа связи с удалёнными объектами (drawing, vmlDrawing, comments, table, image и т.п.).
+ */
+function sanitizeWorksheetRelsXml(xml: string): string {
+  return xml.replace(
+    /<Relationship\b[^>]*(?:\/>|>[\s\S]*?<\/Relationship>)/gi,
+    (tag) => {
+      if (
+        /(?:drawing|vmlDrawing|comments|threadedComment|table|image|media|hyperlink|oleObject|control|chart|customXml)/i.test(
+          tag,
+        )
+      ) {
+        return '';
+      }
+      return tag;
+    },
+  );
+}
+
+/**
+ * Пересобирает .xlsx-архив без графики, примечаний и именованных диапазонов печати,
+ * сохраняя ячейки, формулы, объединённые области, sharedStrings и стили.
+ */
+async function sanitizeXlsxBufferForExcelJs(buffer: Buffer): Promise<Buffer> {
+  const sourceZip = await JSZip.loadAsync(buffer);
+  const cleanedZip = new JSZip();
+
+  const entries = Object.entries(sourceZip.files);
+  for (const [rawPath, entry] of entries) {
+    if (entry.dir) {
+      continue;
+    }
+
+    const normalizedPath = normalizeOoxmlEntryPath(rawPath);
+    if (IGNORED_OOXML_ENTRY_RE.test(normalizedPath)) {
+      continue;
+    }
+
+    if (/^xl\/worksheets\/sheet\d+\.xml$/i.test(normalizedPath)) {
+      const xml = await entry.async('string');
+      cleanedZip.file(normalizedPath, sanitizeWorksheetXml(xml));
+      continue;
+    }
+
+    if (/^xl\/worksheets\/_rels\/sheet\d+\.xml\.rels$/i.test(normalizedPath)) {
+      const xml = await entry.async('string');
+      cleanedZip.file(normalizedPath, sanitizeWorksheetRelsXml(xml));
+      continue;
+    }
+
+    if (normalizedPath === 'xl/workbook.xml') {
+      const xml = await entry.async('string');
+      const cleanedWorkbookXml = xml.replace(
+        /<(?:[a-zA-Z0-9_-]+:)?definedNames\b[^>]*(?:\/>|>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?definedNames>)/gi,
+        '',
+      );
+      cleanedZip.file(normalizedPath, cleanedWorkbookXml);
+      continue;
+    }
+
+    if (normalizedPath === 'xl/_rels/workbook.xml.rels') {
+      const xml = await entry.async('string');
+      const normalizedRelsXml = xml
+        .replace(/worksheets\/sheet(\d+)\.xml/gi, 'worksheets/sheet$1.xml')
+        .replace(/sharedstrings\.xml/gi, 'sharedStrings.xml')
+        .replace(/styles\.xml/gi, 'styles.xml');
+      cleanedZip.file(normalizedPath, normalizedRelsXml);
+      continue;
+    }
+
+    const rawBytes = await entry.async('nodebuffer');
+    cleanedZip.file(normalizedPath, rawBytes);
+  }
+
+  return cleanedZip.generateAsync({ type: 'nodebuffer' });
+}
+
+/**
+ * Загружает книгу Excel с безопасным запасным разбором для 1С-.xlsx (рисунки без префикса xdr, регистр путей и др.).
+ */
+async function loadOgfWorkbook(buffer: Buffer): Promise<ExcelJS.Workbook> {
+  assertSupportedXlsxSignature(buffer);
+
+  let primaryError: unknown = null;
+  try {
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
+    if (workbook.worksheets.length > 0) {
+      return workbook;
+    }
+  } catch (error) {
+    primaryError = error;
+  }
+
+  try {
+    const sanitizedBuffer = await sanitizeXlsxBufferForExcelJs(buffer);
+    const fallbackWorkbook = new ExcelJS.Workbook();
+    await fallbackWorkbook.xlsx.load(sanitizedBuffer as unknown as ArrayBuffer);
+    return fallbackWorkbook;
+  } catch (fallbackError) {
+    const effectiveError = fallbackError ?? primaryError;
+    const reason =
+      effectiveError instanceof Error
+        ? effectiveError.message
+        : String(effectiveError);
+    throw new OgfImportError(
+      `Не удалось прочитать Excel-файл (.xlsx): ${reason}`,
+    );
+  }
+}
+
 /**
  * Разбирает и проверяет .xlsx файл «Материальная ведомость» из 1С для склада ОГФ.
  */
@@ -484,15 +654,7 @@ export async function parseOgfXlsxFile(
     throw new OgfImportError('Файл пуст.');
   }
 
-  const workbook = new ExcelJS.Workbook();
-  try {
-    await workbook.xlsx.load(buffer as unknown as ArrayBuffer);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new OgfImportError(
-      `Не удалось прочитать Excel-файл (.xlsx): ${reason}`,
-    );
-  }
+  const workbook = await loadOgfWorkbook(buffer);
 
   const worksheet = workbook.worksheets[0];
   if (!worksheet || worksheet.rowCount === 0) {
