@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { collapseWhitespace, parseLocalizedNumber } from './stockImport';
+import { getAlmatyTodayIso, truncateLabel } from './stockSearch';
 
 /**
  * Очищенная строка позиции «Материальной ведомости» ОГФ для сохранения в ogf_ledger.
@@ -73,6 +74,16 @@ export class OgfImportError extends Error {
   }
 }
 
+/**
+ * Дополнительные параметры разбора файла «Материальная ведомость» ОГФ.
+ */
+export interface ParseOgfXlsxOptions {
+  /** Подпись к файлу в Telegram (используется как запасной источник периода). */
+  caption?: string;
+  /** Текущее время для проверки границ периода в часовом поясе Asia/Almaty (удобно для тестов). */
+  now?: Date;
+}
+
 interface OgfColumnMap {
   name: number;
   account: number;
@@ -112,34 +123,53 @@ const DEFAULT_OGF_COLUMNS: OgfColumnMap = {
 
 const TOTALS_TOLERANCE = 0.5;
 const BALANCE_TOLERANCE = 0.01;
+const MAX_OGF_PERIOD_DAYS = 400;
+const TOP_PERIOD_SCAN_ROWS = 12;
+const MAX_DIAGNOSTIC_CELLS = 5;
+const MAX_DIAGNOSTIC_CELL_LEN = 80;
 
 /**
- * Извлекает текстовое представление ячейки ExcelJS (поддерживает richText, формулы и даты).
+ * Нормализует пробелы (включая неразрывные и узкие пробелы) и удаляет невидимые символы.
+ */
+function normalizePeriodText(raw: string): string {
+  return collapseWhitespace(
+    raw.replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[\u00A0\u202F]/g, ' '),
+  );
+}
+
+/**
+ * Преобразует объект Date в строку формата ДД.ММ.ГГГГ (по UTC, как хранит ExcelJS).
+ */
+function formatExcelUtcDateRu(value: Date): string {
+  return `${String(value.getUTCDate()).padStart(2, '0')}.${String(
+    value.getUTCMonth() + 1,
+  ).padStart(2, '0')}.${value.getUTCFullYear()}`;
+}
+
+/**
+ * Извлекает текстовое представление ячейки ExcelJS (для объединённых ячеек читает главную ячейку).
  */
 function extractCellText(cell: ExcelJS.Cell | undefined): string {
   if (!cell) {
     return '';
   }
-  const value = cell.value;
+  const targetCell = cell.isMerged && cell.master ? cell.master : cell;
+  const value = targetCell.value;
   if (value === null || value === undefined) {
     return '';
   }
   if (typeof value === 'string') {
-    return collapseWhitespace(value);
+    return normalizePeriodText(value);
   }
   if (typeof value === 'number' || typeof value === 'boolean') {
-    return collapseWhitespace(String(value));
+    return normalizePeriodText(String(value));
   }
   if (value instanceof Date) {
-    return collapseWhitespace(
-      `${String(value.getUTCDate()).padStart(2, '0')}.${String(
-        value.getUTCMonth() + 1,
-      ).padStart(2, '0')}.${value.getUTCFullYear()}`,
-    );
+    return formatExcelUtcDateRu(value);
   }
   if (typeof value === 'object') {
     if ('richText' in value && Array.isArray(value.richText)) {
-      return collapseWhitespace(
+      return normalizePeriodText(
         value.richText.map((part) => part.text ?? '').join(''),
       );
     }
@@ -148,13 +178,16 @@ function extractCellText(cell: ExcelJS.Cell | undefined): string {
       if (res === null || res === undefined) {
         return '';
       }
+      if (res instanceof Date) {
+        return formatExcelUtcDateRu(res);
+      }
       if (typeof res === 'object' && 'error' in res) {
         return '';
       }
-      return collapseWhitespace(String(res));
+      return normalizePeriodText(String(res));
     }
     if ('text' in value && typeof value.text === 'string') {
-      return collapseWhitespace(value.text);
+      return normalizePeriodText(value.text);
     }
   }
   return '';
@@ -286,53 +319,307 @@ function normalizeWarehouseLabel(raw: string): string {
     .toLowerCase();
 }
 
+// Шаблон даты: ДД.ММ.ГГГГ или ДД.ММ.ГГ с необязательным суффиксом «г.»
+const DATE_TOKEN_PATTERN =
+  '(?<!\\d)(\\d{1,2}\\.\\d{1,2}\\.(?:\\d{4}|\\d{2}))(?!\\d)(?:\\s*г\\.?(?![а-яёa-z0-9]))?';
+// Разделитель диапазона для «за ...»: дефис/тире или слово «по» (с пробелами или без)
+const ZA_RANGE_SEP_PATTERN =
+  '(?:\\s*[-–—−]\\s*|\\s*(?<![а-яёa-z])по(?:\\s+|(?=\\d)))';
+// Разделитель диапазона для строки «Период ...» и подписи (дополнительно допускает «и» для «Между ... и ...»)
+const FLEX_RANGE_SEP_PATTERN =
+  '(?:\\s*[-–—−]\\s*|\\s*(?<![а-яёa-z])(?:по|и)(?:\\s+|(?=\\d)))';
+
+const ZA_PREFIX_PATTERN =
+  '(?<![а-яёa-z0-9])за(?![а-яёa-z])(?:[^.\\n]{0,30})??';
+const PERIOD_PREFIX_PATTERN =
+  '(?<![а-яёa-z0-9])период(?![а-яёa-z0-9])(?:[^.\\n]{0,30})??';
+
+const ZA_RANGE_RE = new RegExp(
+  `${ZA_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}${ZA_RANGE_SEP_PATTERN}${DATE_TOKEN_PATTERN}`,
+  'iu',
+);
+const ZA_SINGLE_RE = new RegExp(
+  `${ZA_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}`,
+  'iu',
+);
+
+const PERIOD_RANGE_RE = new RegExp(
+  `${PERIOD_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}${FLEX_RANGE_SEP_PATTERN}${DATE_TOKEN_PATTERN}`,
+  'iu',
+);
+const PERIOD_SINGLE_RE = new RegExp(
+  `${PERIOD_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}`,
+  'iu',
+);
+
+const CAPTION_RANGE_RE = new RegExp(
+  `${DATE_TOKEN_PATTERN}${FLEX_RANGE_SEP_PATTERN}${DATE_TOKEN_PATTERN}`,
+  'iu',
+);
+const CAPTION_SINGLE_RE = new RegExp(DATE_TOKEN_PATTERN, 'iu');
+
 /**
- * Ищет период отчёта (приоритетно в A2, затем в верхних строках листа).
+ * Считает количество календарных дней в периоде включительно.
+ */
+function countPeriodDaysInclusive(dateFrom: string, dateTo: string): number {
+  const f = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateFrom);
+  const t = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateTo);
+  if (!f || !t) {
+    return 0;
+  }
+  const fromUtc = Date.UTC(Number(f[1]), Number(f[2]) - 1, Number(f[3]));
+  const toUtc = Date.UTC(Number(t[1]), Number(t[2]) - 1, Number(t[3]));
+  return Math.floor((toUtc - fromUtc) / (24 * 60 * 60 * 1000)) + 1;
+}
+
+/**
+ * Проверяет корректность найденного периода:
+ * - dateFrom не позже dateTo;
+ * - обе даты не в будущем (по часовому поясу Asia/Almaty);
+ * - длина периода не превышает 400 дней.
+ */
+function validatePeriodRange(
+  dateFrom: string,
+  dateTo: string,
+  now: Date,
+): { dateFrom: string; dateTo: string } {
+  if (dateFrom > dateTo) {
+    throw new OgfImportError(
+      `Дата начала периода (${formatIsoDateRu(dateFrom)}) больше даты окончания (${formatIsoDateRu(dateTo)}).`,
+    );
+  }
+
+  const todayAlmaty = getAlmatyTodayIso(now);
+  if (dateFrom > todayAlmaty || dateTo > todayAlmaty) {
+    throw new OgfImportError(
+      `Период отчёта (${formatIsoDateRu(dateFrom)} – ${formatIsoDateRu(dateTo)}) не может быть в будущем (сегодня по Asia/Almaty: ${formatIsoDateRu(todayAlmaty)}).`,
+    );
+  }
+
+  const periodDays = countPeriodDaysInclusive(dateFrom, dateTo);
+  if (periodDays > MAX_OGF_PERIOD_DAYS) {
+    throw new OgfImportError(
+      `Период отчёта (${periodDays} дн.) превышает допустимый максимум в ${MAX_OGF_PERIOD_DAYS} дней.`,
+    );
+  }
+
+  return { dateFrom, dateTo };
+}
+
+/**
+ * Пытается извлечь диапазон или одиночную дату из строки с помощью переданной пары регулярных выражений.
+ */
+function tryParsePeriodPair(
+  rawText: string,
+  rangeRe: RegExp,
+  singleRe: RegExp,
+): { dateFrom: string; dateTo: string } | null {
+  const text = normalizePeriodText(rawText);
+  if (!text) {
+    return null;
+  }
+
+  const rangeMatch = rangeRe.exec(text);
+  if (rangeMatch) {
+    const dateFrom = parseRuDateToIso(rangeMatch[1]);
+    const dateTo = parseRuDateToIso(rangeMatch[2]);
+    if (!dateFrom || !dateTo) {
+      throw new OgfImportError(
+        `Некорректная дата периода в тексте «${truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN)}».`,
+      );
+    }
+    return { dateFrom, dateTo };
+  }
+
+  const singleMatch = singleRe.exec(text);
+  if (singleMatch) {
+    const date = parseRuDateToIso(singleMatch[1]);
+    if (!date) {
+      throw new OgfImportError(
+        `Некорректная дата периода в тексте «${truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN)}».`,
+      );
+    }
+    return { dateFrom: date, dateTo: date };
+  }
+
+  return null;
+}
+
+/**
+ * Собирает уникальные непустые ячейки (с учётом главных ячеек объединённых областей)
+ * и тексты строк из первых N строк листа.
+ */
+function collectTopWorksheetTexts(
+  worksheet: ExcelJS.Worksheet,
+  maxCol: number,
+  maxRows: number,
+): {
+  rows: Array<{ rowNumber: number; cellTexts: string[]; rowText: string }>;
+  firstFiveCells: string[];
+} {
+  const topLimit = Math.min(worksheet.rowCount, maxRows);
+  const seenSheetMasters = new Set<string>();
+  const firstFiveCells: string[] = [];
+  const rows: Array<{ rowNumber: number; cellTexts: string[]; rowText: string }> = [];
+
+  for (let r = 1; r <= topLimit; r += 1) {
+    const row = worksheet.getRow(r);
+    const seenRowMasters = new Set<string>();
+    const colEntries: Array<{ col: number; text: string }> = [];
+
+    // Сначала читаем все реально заполненные ячейки строки (включая колонки правее maxCol)
+    row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+      const targetCell = cell.isMerged && cell.master ? cell.master : cell;
+      const masterAddr = targetCell.address;
+      if (seenRowMasters.has(masterAddr)) {
+        return;
+      }
+      seenRowMasters.add(masterAddr);
+
+      const text = extractCellText(targetCell);
+      if (!text) {
+        return;
+      }
+
+      colEntries.push({ col: colNumber, text });
+
+      if (!seenSheetMasters.has(masterAddr)) {
+        seenSheetMasters.add(masterAddr);
+        if (firstFiveCells.length < MAX_DIAGNOSTIC_CELLS) {
+          firstFiveCells.push(truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN));
+        }
+      }
+    });
+
+    // Дополнительно проверяем столбцы 1..maxCol на случай объединённых ячеек, чья главная ячейка выше
+    for (let c = 1; c <= maxCol; c += 1) {
+      const cell = row.getCell(c);
+      const targetCell = cell.isMerged && cell.master ? cell.master : cell;
+      const masterAddr = targetCell.address;
+      if (seenRowMasters.has(masterAddr)) {
+        continue;
+      }
+      seenRowMasters.add(masterAddr);
+
+      const text = extractCellText(targetCell);
+      if (!text) {
+        continue;
+      }
+
+      colEntries.push({ col: c, text });
+
+      if (!seenSheetMasters.has(masterAddr)) {
+        seenSheetMasters.add(masterAddr);
+        if (firstFiveCells.length < MAX_DIAGNOSTIC_CELLS) {
+          firstFiveCells.push(truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN));
+        }
+      }
+    }
+
+    colEntries.sort((a, b) => a.col - b.col);
+    const cellTexts = colEntries.map((entry) => entry.text);
+    const rowText = normalizePeriodText(cellTexts.join(' '));
+    rows.push({ rowNumber: r, cellTexts, rowText });
+  }
+
+  return { rows, firstFiveCells };
+}
+
+/**
+ * Ищет период отчёта по приоритетам:
+ * 1) в первых 12 строках листа (во всех ячейках и объединённых строках) по слову «за» + дата/диапазон;
+ * 2) если слова «за» с датой нет — по строке отбора вида «Период ...»;
+ * 3) если в файле не найдено — из подписи к документу (caption).
  */
 function extractReportPeriod(
   worksheet: ExcelJS.Worksheet,
   maxCol: number,
+  options: ParseOgfXlsxOptions,
 ): { dateFrom: string; dateTo: string } {
-  const candidates: string[] = [];
-  const a2Text = extractCellText(worksheet.getCell('A2'));
-  if (a2Text) {
-    candidates.push(a2Text);
-  }
+  const now = options.now ?? new Date();
+  const { rows, firstFiveCells } = collectTopWorksheetTexts(
+    worksheet,
+    maxCol,
+    TOP_PERIOD_SCAN_ROWS,
+  );
 
-  const topLimit = Math.min(worksheet.rowCount, 12);
-  for (let r = 1; r <= topLimit; r += 1) {
-    const rowText = getRowUniqueText(worksheet.getRow(r), maxCol);
-    if (rowText) {
-      candidates.push(rowText);
+  // Шаг 1: поиск по слову «за» + дата/диапазон в первых 12 строках во всех ячейках
+  for (const rowEntry of rows) {
+    for (const cellText of rowEntry.cellTexts) {
+      const parsed = tryParsePeriodPair(cellText, ZA_RANGE_RE, ZA_SINGLE_RE);
+      if (parsed) {
+        return validatePeriodRange(parsed.dateFrom, parsed.dateTo, now);
+      }
+    }
+    // Если «за» и дата попали в соседние ячейки одной строки
+    if (rowEntry.rowText) {
+      const parsedFromRow = tryParsePeriodPair(
+        rowEntry.rowText,
+        ZA_RANGE_RE,
+        ZA_SINGLE_RE,
+      );
+      if (parsedFromRow) {
+        return validatePeriodRange(
+          parsedFromRow.dateFrom,
+          parsedFromRow.dateTo,
+          now,
+        );
+      }
     }
   }
 
-  const periodWithTitleRe =
-    /Материальная\s+ведомость.*?\b(\d{1,2}\.\d{1,2}\.\d{2,4})\s*[-–—]\s*(\d{1,2}\.\d{1,2}\.\d{2,4})/iu;
-  const fallbackPeriodRe =
-    /\b(\d{1,2}\.\d{1,2}\.\d{2,4})\s*[-–—]\s*(\d{1,2}\.\d{1,2}\.\d{2,4})\b/u;
-
-  for (const text of candidates) {
-    const match = periodWithTitleRe.exec(text) ?? (text.includes('Материальная ведомость') ? fallbackPeriodRe.exec(text) : null);
-    if (match) {
-      const dateFrom = parseRuDateToIso(match[1]);
-      const dateTo = parseRuDateToIso(match[2]);
-      if (!dateFrom || !dateTo) {
-        throw new OgfImportError(
-          `Некорректная дата периода в заголовке «${text}».`,
+  // Шаг 2: поиск по строке отбора вида «Период ...» в первых 12 строках
+  for (const rowEntry of rows) {
+    for (const cellText of rowEntry.cellTexts) {
+      const parsed = tryParsePeriodPair(
+        cellText,
+        PERIOD_RANGE_RE,
+        PERIOD_SINGLE_RE,
+      );
+      if (parsed) {
+        return validatePeriodRange(parsed.dateFrom, parsed.dateTo, now);
+      }
+    }
+    if (rowEntry.rowText) {
+      const parsedFromRow = tryParsePeriodPair(
+        rowEntry.rowText,
+        PERIOD_RANGE_RE,
+        PERIOD_SINGLE_RE,
+      );
+      if (parsedFromRow) {
+        return validatePeriodRange(
+          parsedFromRow.dateFrom,
+          parsedFromRow.dateTo,
+          now,
         );
       }
-      if (dateFrom > dateTo) {
-        throw new OgfImportError(
-          `Дата начала периода (${match[1]}) больше даты окончания (${match[2]}).`,
-        );
-      }
-      return { dateFrom, dateTo };
     }
   }
+
+  // Шаг 3: запасной разбор даты или диапазона из подписи (caption) к файлу
+  if (options.caption) {
+    const parsedFromCaption = tryParsePeriodPair(
+      options.caption,
+      CAPTION_RANGE_RE,
+      CAPTION_SINGLE_RE,
+    );
+    if (parsedFromCaption) {
+      return validatePeriodRange(
+        parsedFromCaption.dateFrom,
+        parsedFromCaption.dateTo,
+        now,
+      );
+    }
+  }
+
+  // Шаг 4: период нигде не найден — возвращаем админу первые 5 непустых ячеек и подсказку про подпись
+  const cellsPreview =
+    firstFiveCells.length > 0
+      ? firstFiveCells.map((text, idx) => `${idx + 1}. «${text}»`).join('\n')
+      : '— непустые ячейки в первых 12 строках не найдены';
 
   throw new OgfImportError(
-    'Не найден период отчёта в файле (ожидается строка вида «Материальная ведомость за ДД.ММ.ГГГГ - ДД.ММ.ГГГГ» в ячейке A2).',
+    `Не нашёл период в файле.\nПервые непустые ячейки в шапке листа:\n${cellsPreview}\nПодсказка: отправьте этот файл с датой «ДД.ММ.ГГГГ» или диапазоном «ДД.ММ.ГГГГ - ДД.ММ.ГГГГ» в подписи к сообщению.`,
   );
 }
 
@@ -649,6 +936,7 @@ async function loadOgfWorkbook(buffer: Buffer): Promise<ExcelJS.Workbook> {
 export async function parseOgfXlsxFile(
   buffer: Buffer,
   expectedWarehouse: string = 'Отделение ОГФ',
+  options: ParseOgfXlsxOptions = {},
 ): Promise<OgfImportReport> {
   if (!buffer || buffer.length === 0) {
     throw new OgfImportError('Файл пуст.');
@@ -662,7 +950,7 @@ export async function parseOgfXlsxFile(
   }
 
   const maxCol = Math.max(worksheet.columnCount, 20);
-  const { dateFrom, dateTo } = extractReportPeriod(worksheet, maxCol);
+  const { dateFrom, dateTo } = extractReportPeriod(worksheet, maxCol, options);
   const { headerRowIndex, subHeaderRowIndex, columns } =
     detectOgfTableStructure(worksheet, maxCol);
 

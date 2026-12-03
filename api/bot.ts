@@ -678,7 +678,9 @@ export function createBot(
     if (isOgfXlsx) {
       let ogfReport;
       try {
-        ogfReport = await parseOgfXlsxFile(fileBuffer, config.ogfWarehouseName);
+        ogfReport = await parseOgfXlsxFile(fileBuffer, config.ogfWarehouseName, {
+          caption,
+        });
       } catch (error) {
         if (error instanceof OgfImportError) {
           await ctx.reply(

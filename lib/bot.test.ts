@@ -3596,6 +3596,278 @@ test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Stat
   assert.deepEqual(mainQueries, ['анальгин']);
 });
 
+test('OGF period extraction: single-day, all top-12 cells, Период row, caption fallback, 5-cell diagnostic & validation', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const { OgfImportError, parseOgfXlsxFile } = await import('./ogfImport');
+
+  async function buildCustomHeaderOgfBuffer(
+    configureTop: (ws: import('exceljs').Worksheet) => void,
+  ): Promise<Buffer> {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Лист1');
+    configureTop(ws);
+
+    const h = ws.getRow(13);
+    h.getCell(2).value = 'Номенклатура';
+    h.getCell(6).value = 'Код';
+    h.getCell(7).value = 'Ед.изм.';
+    h.getCell(11).value = 'Начальный остаток';
+    h.getCell(13).value = 'Итого приход';
+    h.getCell(15).value = 'Итого расход';
+    h.getCell(18).value = 'Конечный остаток';
+
+    const sh = ws.getRow(14);
+    sh.getCell(11).value = 'Количество';
+    sh.getCell(12).value = 'Сумма';
+    sh.getCell(13).value = 'Количество';
+    sh.getCell(14).value = 'Сумма';
+    sh.getCell(15).value = 'Количество';
+    sh.getCell(16).value = 'Сумма';
+    sh.getCell(18).value = 'Количество';
+    sh.getCell(19).value = 'Сумма';
+
+    const d = ws.getRow(15);
+    d.getCell(2).value = 'Парацетамол 500 мг';
+    d.getCell(6).value = '0000999';
+    d.getCell(7).value = 'таб';
+    d.getCell(11).value = 10;
+    d.getCell(12).value = 100;
+    d.getCell(13).value = 0;
+    d.getCell(14).value = 0;
+    d.getCell(15).value = 2;
+    d.getCell(16).value = 20;
+    d.getCell(18).value = 8;
+    d.getCell(19).value = 80;
+
+    return Buffer.from(await wb.xlsx.writeBuffer());
+  }
+
+  const fixedNow = new Date('2026-12-03T10:00:00+05:00');
+
+  // 1. Однодневный отчёт с «за ... г.» и неразрывными пробелами в другой ячейке (не A2), объединённой с соседними
+  const singleCellD3Buf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A1').value = 'Организация: Аптека ОДБ';
+    ws.getCell('D3').value = 'Материальная\u00A0ведомость   за\u00A003.12.2026\u00A0г.';
+    ws.mergeCells('D3:H3');
+    ws.getCell('B11').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  const singleRes = await parseOgfXlsxFile(singleCellD3Buf, 'Отделение ОГФ', {
+    now: fixedNow,
+  });
+  assert.equal(singleRes.dateFrom, '2026-12-03');
+  assert.equal(singleRes.dateTo, '2026-12-03');
+
+  // 2. Диапазон с разделителями «по», «—» без пробелов, «за» и дата в соседних ячейках
+  const poRangeBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('C4').value = 'Ведомость остатков за\u00A001.12.2026\u00A0г. по 03.12.2026 г.';
+    ws.getCell('A10').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  const poRes = await parseOgfXlsxFile(poRangeBuf, 'Отделение ОГФ', {
+    now: fixedNow,
+  });
+  assert.equal(poRes.dateFrom, '2026-12-01');
+  assert.equal(poRes.dateTo, '2026-12-03');
+
+  const compactDashSplitBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A2').value = 'Материальная ведомость за';
+    ws.getCell('B2').value = '01.12.2026—03.12.2026';
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  const compactRes = await parseOgfXlsxFile(compactDashSplitBuf, 'Отделение ОГФ', {
+    now: fixedNow,
+  });
+  assert.equal(compactRes.dateFrom, '2026-12-01');
+  assert.equal(compactRes.dateTo, '2026-12-03');
+
+  // 3. Если нет «за», используется строка отбора «Период ...»
+  const periodRowBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A2').value = 'Материальная ведомость по складу';
+    ws.getCell('A3').value = 'Период: 01.12.2026 - 03.12.2026 г.';
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  const periodRowRes = await parseOgfXlsxFile(periodRowBuf, 'Отделение ОГФ', {
+    now: fixedNow,
+  });
+  assert.equal(periodRowRes.dateFrom, '2026-12-01');
+  assert.equal(periodRowRes.dateTo, '2026-12-03');
+
+  // 4. Запасной разбор периода из подписи (caption) и диагностика первых 5 непустых ячеек при отсутствии
+  const noPeriodBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A1').value =
+      'Очень длинный заголовок организации Аптека ОДБ который нужно обрезать до восьмидесяти символов в подсказке администратору';
+    ws.mergeCells('A1:E1');
+    ws.getCell('B2').value = 'Материальная ведомость (без даты)';
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+    ws.getCell('A5').value = 'Подразделение: Терапия';
+    ws.getCell('A6').value = 'Ответственный: Иванов И.И.';
+    ws.getCell('A7').value = 'Шестая ячейка не должна попасть';
+  });
+
+  const captionRes = await parseOgfXlsxFile(noPeriodBuf, 'Отделение ОГФ', {
+    caption: '03.12.2026',
+    now: fixedNow,
+  });
+  assert.equal(captionRes.dateFrom, '2026-12-03');
+  assert.equal(captionRes.dateTo, '2026-12-03');
+
+  await assert.rejects(
+    () => parseOgfXlsxFile(noPeriodBuf, 'Отделение ОГФ', { now: fixedNow }),
+    (err: unknown) => {
+      if (!(err instanceof OgfImportError)) return false;
+      assert.match(err.message, /Не нашёл период в файле/);
+      assert.match(err.message, /1\. «Очень длинный заголовок/);
+      assert.match(err.message, /5\. «Ответственный: Иванов И\.И\.»/);
+      assert.doesNotMatch(err.message, /Шестая ячейка/);
+      assert.match(err.message, /подписи/i);
+      const firstLine = err.message
+        .split('\n')
+        .find((l) => l.startsWith('1. «'));
+      assert.ok(firstLine);
+      const snippet = firstLine.slice(4, -1);
+      assert.ok(snippet.length <= 80);
+      return true;
+    },
+  );
+
+  // 5. Проверки корректности: dateFrom > dateTo, дата в будущем по Asia/Almaty, > 400 дней
+  const reversedBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A2').value = 'Материальная ведомость за 03.12.2026 - 01.12.2026';
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  await assert.rejects(
+    () => parseOgfXlsxFile(reversedBuf, 'Отделение ОГФ', { now: fixedNow }),
+    (err: unknown) =>
+      err instanceof OgfImportError && /больше даты окончания/.test(err.message),
+  );
+
+  const futureBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A2').value = 'Материальная ведомость за 04.12.2026';
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  await assert.rejects(
+    () => parseOgfXlsxFile(futureBuf, 'Отделение ОГФ', { now: fixedNow }),
+    (err: unknown) =>
+      err instanceof OgfImportError && /в будущем/.test(err.message),
+  );
+
+  const tooLongBuf = await buildCustomHeaderOgfBuffer((ws) => {
+    ws.getCell('A2').value = 'Материальная ведомость за 01.01.2025 - 03.12.2026';
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  await assert.rejects(
+    () => parseOgfXlsxFile(tooLongBuf, 'Отделение ОГФ', { now: fixedNow }),
+    (err: unknown) =>
+      err instanceof OgfImportError && /400 дней/.test(err.message),
+  );
+
+  // 6. Сквозная загрузка через обработчик бота с датой в caption
+  const savedPeriods: Array<{ dateFrom: string; dateTo: string }> = [];
+  const calls: RecordedApiCall[] = [];
+  const bot = createBot(
+    makeTestConfig(),
+    { store: new InMemoryAccessStore() },
+    {
+      downloadDocument: async () => noPeriodBuf,
+      ogf: {
+        async saveReport(params) {
+          savedPeriods.push({ dateFrom: params.dateFrom, dateTo: params.dateTo });
+          return {
+            report_id: 99,
+            replaced: false,
+            items_count: params.rows.length,
+            overlapped_periods: '',
+          };
+        },
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardEntry() {
+          return null;
+        },
+        async getLowDays() {
+          return 7;
+        },
+        async getConsumption() {
+          return [];
+        },
+        async listCategories() {
+          return [];
+        },
+        async getDaily() {
+          return [];
+        },
+        async searchAllItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getStatsItemMeta() {
+          return null;
+        },
+        async setSearchMode() {},
+        async saveOgfUserState() {},
+        async setLowDays() {},
+        async saveOgfStatsUserState() {},
+      },
+    },
+  );
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: 950 } } as never;
+  });
+
+  // Без caption — админ получает «Не нашёл период в файле» + ячейки + подсказку
+  await bot.handleUpdate({
+    update_id: 901,
+    message: {
+      message_id: 901,
+      date: 1735689600,
+      chat: { id: 1001, type: 'private' as const, first_name: 'Admin' },
+      from: { id: 1001, is_bot: false, first_name: 'Admin' },
+      document: {
+        file_id: 'doc-no-period',
+        file_unique_id: 'doc-no-period-u',
+        file_name: 'vedomost.xlsx',
+        file_size: noPeriodBuf.length,
+      },
+    },
+  });
+  assert.match(String(calls.at(-1)?.payload.text), /Не нашёл период в файле/);
+
+  // С caption «03.12.2026» — файл принимается как однодневный отчёт
+  calls.length = 0;
+  await bot.handleUpdate({
+    update_id: 902,
+    message: {
+      message_id: 902,
+      date: 1735689600,
+      chat: { id: 1001, type: 'private' as const, first_name: 'Admin' },
+      from: { id: 1001, is_bot: false, first_name: 'Admin' },
+      caption: '03.12.2026',
+      document: {
+        file_id: 'doc-with-caption',
+        file_unique_id: 'doc-with-caption-u',
+        file_name: 'vedomost.xlsx',
+        file_size: noPeriodBuf.length,
+      },
+    },
+  });
+  assert.deepEqual(savedPeriods, [
+    { dateFrom: '2026-12-03', dateTo: '2026-12-03' },
+  ]);
+  assert.match(String(calls.at(-1)?.payload.text), /• Период: 03\.12\.2026/);
+});
+
+
 
 
 
