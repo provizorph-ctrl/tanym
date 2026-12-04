@@ -142,6 +142,18 @@ export interface SaveOgfReportResult {
   overlapped_periods: string;
 }
 
+/**
+ * Краткая информация о загруженном отчёте ОГФ из таблицы ogf_reports.
+ */
+export interface OgfReportSummary {
+  id: number;
+  date_from: string;
+  date_to: string;
+  warehouse: string;
+  uploaded_at: string;
+  items_count: number;
+}
+
 let cachedClient: SupabaseClient | null = null;
 
 /**
@@ -1501,6 +1513,101 @@ export async function getOgfStatsItemMeta(
     mnn: latestForItem.mnn ? String(latestForItem.mnn) : null,
     closing_qty: rowInGlobalLatest ? Number(rowInGlobalLatest.closing_qty) || 0 : 0,
     latest_date_to: globalLatest.date_to,
+  };
+}
+
+/**
+ * Возвращает список загруженных отчётов ОГФ (от новых периодов к старым).
+ */
+export async function listOgfReports(
+  limit = 50,
+  db: SupabaseClient = getDb(),
+): Promise<OgfReportSummary[]> {
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit), 200));
+  const { data, error } = await db
+    .from('ogf_reports')
+    .select('id, date_from, date_to, warehouse, uploaded_at, items_count')
+    .order('date_to', { ascending: false })
+    .order('date_from', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(safeLimit);
+
+  if (error) {
+    throw formatDbError('Ошибка чтения списка отчётов ogf_reports', error);
+  }
+
+  return ((data ?? []) as Array<Record<string, unknown>>).map((row) => ({
+    id: Number(row.id) || 0,
+    date_from: String(row.date_from ?? ''),
+    date_to: String(row.date_to ?? ''),
+    warehouse: String(row.warehouse ?? ''),
+    uploaded_at: String(row.uploaded_at ?? ''),
+    items_count: Number(row.items_count) || 0,
+  }));
+}
+
+/**
+ * Возвращает один отчёт ОГФ по его номеру (id) или null, если не найден.
+ */
+export async function getOgfReportById(
+  id: number,
+  db: SupabaseClient = getDb(),
+): Promise<OgfReportSummary | null> {
+  const { data, error } = await db
+    .from('ogf_reports')
+    .select('id, date_from, date_to, warehouse, uploaded_at, items_count')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка чтения отчёта ogf_reports', error);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    id: Number(row.id) || 0,
+    date_from: String(row.date_from ?? ''),
+    date_to: String(row.date_to ?? ''),
+    warehouse: String(row.warehouse ?? ''),
+    uploaded_at: String(row.uploaded_at ?? ''),
+    items_count: Number(row.items_count) || 0,
+  };
+}
+
+/**
+ * Удаляет отчёт ОГФ по номеру (id); строки в ogf_ledger удаляются каскадно по внешнему ключу.
+ */
+export async function deleteOgfReport(
+  id: number,
+  db: SupabaseClient = getDb(),
+): Promise<OgfReportSummary | null> {
+  const { data, error } = await db
+    .from('ogf_reports')
+    .delete()
+    .eq('id', id)
+    .select('id, date_from, date_to, warehouse, uploaded_at, items_count')
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка удаления отчёта ogf_reports', error);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    id: Number(row.id) || 0,
+    date_from: String(row.date_from ?? ''),
+    date_to: String(row.date_to ?? ''),
+    warehouse: String(row.warehouse ?? ''),
+    uploaded_at: String(row.uploaded_at ?? ''),
+    items_count: Number(row.items_count) || 0,
   };
 }
 

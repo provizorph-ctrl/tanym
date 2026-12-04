@@ -52,6 +52,8 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'ogf_grant', description: 'Выдать доступ к ОГФ по ID' },
   { command: 'ogf_revoke', description: 'Отозвать доступ к ОГФ по ID' },
   { command: 'ogf_days', description: 'Порог «Скоро закончится» ОГФ (1–90 дн.)' },
+  { command: 'ogf_reports', description: 'Список загруженных отчётов ОГФ' },
+  { command: 'ogf_delete', description: 'Удалить отчёт ОГФ по номеру' },
   { command: 'undo', description: 'Откатить остатки к резервной копии' },
   { command: 'refresh', description: 'Обновить оформление и команды бота' },
 ];
@@ -236,6 +238,8 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
       '• /ogf_grant ID — выдать доступ к модулю ОГФ',
       '• /ogf_revoke ID — отозвать доступ к модулю ОГФ',
       '• /ogf_days N — задать порог «Скоро закончится» ОГФ (от 1 до 90 дней)',
+      '• /ogf_reports — список загруженных отчётов ОГФ',
+      '• /ogf_delete N — удалить отчёт ОГФ по номеру (с подтверждением)',
       '• /setdays N — задать порог сроков годности (от 7 до 365 дней)',
       '• /digest_test — отправить тестовый отчёт рассылки только себе',
       '• /undo — откатить остатки к резервной копии (повторно — вернуть обратно)',

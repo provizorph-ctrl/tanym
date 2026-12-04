@@ -269,6 +269,63 @@ function getRowUniqueText(row: ExcelJS.Row, maxCol: number): string {
 }
 
 /**
+ * Словарь русских названий месяцев в именительном и родительном падежах.
+ */
+const RU_MONTHS: Record<string, number> = {
+  январь: 1,
+  января: 1,
+  февраль: 2,
+  февраля: 2,
+  март: 3,
+  марта: 3,
+  апрель: 4,
+  апреля: 4,
+  май: 5,
+  мая: 5,
+  июнь: 6,
+  июня: 6,
+  июль: 7,
+  июля: 7,
+  август: 8,
+  августа: 8,
+  сентябрь: 9,
+  сентября: 9,
+  октябрь: 10,
+  октября: 10,
+  ноябрь: 11,
+  ноября: 11,
+  декабрь: 12,
+  декабря: 12,
+};
+
+/**
+ * Собирает YYYY-MM-DD с календарной проверкой (например, 31 ноября -> null).
+ */
+function buildValidIsoDate(year: number, month: number, day: number): string | null {
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    probe.getUTCFullYear() !== year ||
+    probe.getUTCMonth() + 1 !== month ||
+    probe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Возвращает последний календарный день указанного месяца и года.
+ */
+function getLastDayOfMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+/**
  * Разбирает дату формата ДД.ММ.ГГГГ или ДД.ММ.ГГ в YYYY-MM-DD с проверкой календаря.
  */
 function parseRuDateToIso(raw: string): string | null {
@@ -284,20 +341,39 @@ function parseRuDateToIso(raw: string): string | null {
     year += 2000;
   }
 
-  if (year < 1900 || month < 1 || month > 12 || day < 1 || day > 31) {
+  return buildValidIsoDate(year, month, day);
+}
+
+/**
+ * Разбирает словесную или цифровую дату (например: «3 декабря 2026 г.», «03.12.2026 года»).
+ */
+function parseFlexibleDateTokenToIso(rawToken: string): string | null {
+  const cleaned = normalizePeriodText(rawToken)
+    .replace(/\s*(?:г\.?|года?)$/iu, '')
+    .trim();
+
+  if (!cleaned) {
     return null;
   }
 
-  const probe = new Date(Date.UTC(year, month - 1, day));
-  if (
-    probe.getUTCFullYear() !== year ||
-    probe.getUTCMonth() + 1 !== month ||
-    probe.getUTCDate() !== day
-  ) {
+  const numeric = parseRuDateToIso(cleaned);
+  if (numeric) {
+    return numeric;
+  }
+
+  const wordMatch = /^(\d{1,2})\s+([а-яё]+)\s+(\d{4})$/iu.exec(cleaned);
+  if (!wordMatch) {
     return null;
   }
 
-  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  const day = Number(wordMatch[1]);
+  const month = RU_MONTHS[wordMatch[2].toLowerCase()];
+  const year = Number(wordMatch[3]);
+  if (!month) {
+    return null;
+  }
+
+  return buildValidIsoDate(year, month, day);
 }
 
 /**
@@ -336,49 +412,125 @@ function normalizeWarehouseLabel(raw: string): string {
     .toLowerCase();
 }
 
-// Шаблон даты: ДД.ММ.ГГГГ или ДД.ММ.ГГ с необязательным суффиксом «г.»
-const DATE_TOKEN_PATTERN =
-  '(?<!\\d)(\\d{1,2}\\.\\d{1,2}\\.(?:\\d{4}|\\d{2}))(?!\\d)(?:\\s*г\\.?(?![а-яёa-z0-9]))?';
-// Разделитель диапазона для «за ...»: дефис/тире или слово «по» (с пробелами или без)
-const ZA_RANGE_SEP_PATTERN =
+// Названия месяцев (именительный и родительный падеж) без учёта регистра
+const MONTH_WORDS_PATTERN =
+  '(?:январ[ья]|феврал[ья]|март[а]?|апрел[ья]|ма[йя]|июн[яь]|июл[ья]|август[а]?|сентябр[ья]|октябр[ья]|ноябр[ья]|декабр[ья])';
+// Необязательный суффикс «г.», «г», «года», «год»
+const YEAR_SUFFIX_OPT = '(?:\\s*(?:г\\.?|года?)(?![а-яёa-z0-9]))?';
+// Обязательный суффикс «г.» / «года» для одиночного года (чтобы не путать с кодами счетов вроде 1311)
+const YEAR_SUFFIX_REQ = '\\s*(?:г\\.?|года?)(?![а-яёa-z0-9])';
+
+// Атомы одной даты: цифровая (03.12.2026) или словесная (3 декабря 2026 г.)
+const NUMERIC_DATE_UNGROUPED = `(?:(?<!\\d)\\d{1,2}\\.\\d{1,2}\\.(?:\\d{4}|\\d{2})(?!\\d)${YEAR_SUFFIX_OPT})`;
+const WORD_DATE_UNGROUPED = `(?:(?<!\\d)\\d{1,2}\\s+${MONTH_WORDS_PATTERN}\\s+\\d{4}(?!\\d)${YEAR_SUFFIX_OPT})`;
+const ANY_DATE_UNGROUPED = `(?:${WORD_DATE_UNGROUPED}|${NUMERIC_DATE_UNGROUPED})`;
+
+// Разделители диапазона: «-», «–», «—» или слово «по»
+const RANGE_SEP_PATTERN =
   '(?:\\s*[-–—−]\\s*|\\s*(?<![а-яёa-z])по(?:\\s+|(?=\\d)))';
-// Разделитель диапазона для строки «Период ...» и подписи (дополнительно допускает «и» для «Между ... и ...»)
-const FLEX_RANGE_SEP_PATTERN =
+// Для подписи (caption) дополнительно допускаем «и»
+const CAPTION_RANGE_SEP_PATTERN =
   '(?:\\s*[-–—−]\\s*|\\s*(?<![а-яёa-z])(?:по|и)(?:\\s+|(?=\\d)))';
 
-const ZA_PREFIX_PATTERN =
-  '(?<![а-яёa-z0-9])за(?![а-яёa-z])(?:[^.\\n]{0,30})??';
-const PERIOD_PREFIX_PATTERN =
-  '(?<![а-яёa-z0-9])период(?![а-яёa-z0-9])(?:[^.\\n]{0,30})??';
+// Контекстный префикс в ячейках шапки листа («за ...», «период ...», либо «с ... по ...» для диапазонов)
+const HEADER_PREFIX_PATTERN =
+  '(?<![а-яёa-z0-9])(?:за(?:\\s+период)?(?:\\s+(?:с|на))?|период(?:\\s*(?::|с|=|-|–|—))?)(?![а-яёa-z0-9])\\s*';
+const HEADER_RANGE_PREFIX_PATTERN =
+  '(?<![а-яёa-z0-9])(?:за(?:\\s+период)?(?:\\s+с)?|период(?:\\s*(?::|с|=|-|–|—))?|с)(?![а-яёa-z0-9])\\s*';
 
-const ZA_RANGE_RE = new RegExp(
-  `${ZA_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}${ZA_RANGE_SEP_PATTERN}${DATE_TOKEN_PATTERN}`,
+// Уровень 1 (диапазон): две полные даты (словами или цифрами) либо компактный диапазон «с 1 по 3 декабря 2026 г.» / «1 декабря - 3 декабря 2026 г.»
+const HEADER_RANGE_FULL_RE = new RegExp(
+  `${HEADER_RANGE_PREFIX_PATTERN}(${ANY_DATE_UNGROUPED})${RANGE_SEP_PATTERN}(${ANY_DATE_UNGROUPED})`,
   'iu',
 );
-const ZA_SINGLE_RE = new RegExp(
-  `${ZA_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}`,
+const HEADER_RANGE_COMPACT_MONTH_RE = new RegExp(
+  `${HEADER_RANGE_PREFIX_PATTERN}(\\d{1,2})\\s+(${MONTH_WORDS_PATTERN})${RANGE_SEP_PATTERN}(\\d{1,2})\\s+(${MONTH_WORDS_PATTERN})\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
   'iu',
 );
-
-const PERIOD_RANGE_RE = new RegExp(
-  `${PERIOD_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}${FLEX_RANGE_SEP_PATTERN}${DATE_TOKEN_PATTERN}`,
-  'iu',
-);
-const PERIOD_SINGLE_RE = new RegExp(
-  `${PERIOD_PREFIX_PATTERN}${DATE_TOKEN_PATTERN}`,
+const HEADER_RANGE_SAME_MONTH_RE = new RegExp(
+  `${HEADER_RANGE_PREFIX_PATTERN}(\\d{1,2})${RANGE_SEP_PATTERN}(\\d{1,2})\\s+(${MONTH_WORDS_PATTERN})\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
   'iu',
 );
 
-const CAPTION_RANGE_RE = new RegExp(
-  `${DATE_TOKEN_PATTERN}${FLEX_RANGE_SEP_PATTERN}${DATE_TOKEN_PATTERN}`,
+// Уровень 2 (одна дата): словами или цифрами
+const HEADER_SINGLE_DATE_RE = new RegExp(
+  `${HEADER_PREFIX_PATTERN}(${ANY_DATE_UNGROUPED})`,
   'iu',
 );
-const CAPTION_SINGLE_RE = new RegExp(DATE_TOKEN_PATTERN, 'iu');
+
+// Уровень 3 (крупный период): месяц, квартал, полугодие, N месяцев, год
+const HEADER_MONTH_RE = new RegExp(
+  `${HEADER_PREFIX_PATTERN}(${MONTH_WORDS_PATTERN})\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const HEADER_QUARTER_RE = new RegExp(
+  `${HEADER_PREFIX_PATTERN}([1-4]|iv|iii|ii|i)(?:\\s*-?\\s*[йм])?\\s*(?:квартал|кв\\.?)(?![а-яёa-z0-9])\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const HEADER_HALF_YEAR_RE = new RegExp(
+  `${HEADER_PREFIX_PATTERN}([12]|ii|i)(?:\\s*-?\\s*[ео])?\\s*полугоди[ея]\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const HEADER_N_MONTHS_RE = new RegExp(
+  `${HEADER_PREFIX_PATTERN}(\\d{1,2})\\s+месяц(?:ев|а)?\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const HEADER_YEAR_RE = new RegExp(
+  `${HEADER_PREFIX_PATTERN}(\\d{4})${YEAR_SUFFIX_REQ}`,
+  'iu',
+);
+
+// Варианты для подписи (caption), где пользователь может не писать слово «за»
+const CAPTION_RANGE_FULL_RE = new RegExp(
+  `(${ANY_DATE_UNGROUPED})${CAPTION_RANGE_SEP_PATTERN}(${ANY_DATE_UNGROUPED})`,
+  'iu',
+);
+const CAPTION_RANGE_COMPACT_MONTH_RE = new RegExp(
+  `(?<!\\d)(\\d{1,2})\\s+(${MONTH_WORDS_PATTERN})${CAPTION_RANGE_SEP_PATTERN}(\\d{1,2})\\s+(${MONTH_WORDS_PATTERN})\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const CAPTION_RANGE_SAME_MONTH_RE = new RegExp(
+  `(?<!\\d)(\\d{1,2})${CAPTION_RANGE_SEP_PATTERN}(\\d{1,2})\\s+(${MONTH_WORDS_PATTERN})\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const CAPTION_SINGLE_DATE_RE = new RegExp(`(${ANY_DATE_UNGROUPED})`, 'iu');
+const CAPTION_MONTH_RE = new RegExp(
+  `(?<![а-яёa-z0-9])(${MONTH_WORDS_PATTERN})\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const CAPTION_QUARTER_RE = new RegExp(
+  `(?<![а-яёa-z0-9])([1-4]|iv|iii|ii|i)(?:\\s*-?\\s*[йм])?\\s*(?:квартал|кв\\.?)(?![а-яёa-z0-9])\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const CAPTION_HALF_YEAR_RE = new RegExp(
+  `(?<![а-яёa-z0-9])([12]|ii|i)(?:\\s*-?\\s*[ео])?\\s*полугоди[ея]\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const CAPTION_N_MONTHS_RE = new RegExp(
+  `(?<!\\d)(\\d{1,2})\\s+месяц(?:ев|а)?\\s+(\\d{4})(?!\\d)${YEAR_SUFFIX_OPT}`,
+  'iu',
+);
+const CAPTION_YEAR_RE = new RegExp(
+  `(?<!\\d)(\\d{4})${YEAR_SUFFIX_REQ}`,
+  'iu',
+);
+
+/**
+ * Преобразует номер квартала/полугодия из арабских или римских цифр в число.
+ */
+function parseOrdinalToken(raw: string): number {
+  const clean = raw.trim().toLowerCase();
+  if (clean === 'i') return 1;
+  if (clean === 'ii') return 2;
+  if (clean === 'iii') return 3;
+  if (clean === 'iv') return 4;
+  return Number(clean);
+}
 
 /**
  * Считает количество календарных дней в периоде включительно.
  */
-function countPeriodDaysInclusive(dateFrom: string, dateTo: string): number {
+export function countPeriodDaysInclusive(dateFrom: string, dateTo: string): number {
   const f = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateFrom);
   const t = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateTo);
   if (!f || !t) {
@@ -409,7 +561,7 @@ function validatePeriodRange(
   const todayAlmaty = getAlmatyTodayIso(now);
   if (dateFrom > todayAlmaty || dateTo > todayAlmaty) {
     throw new OgfImportError(
-      `Период отчёта (${formatIsoDateRu(dateFrom)} – ${formatIsoDateRu(dateTo)}) не может быть в будущем (сегодня по Asia/Almaty: ${formatIsoDateRu(todayAlmaty)}).`,
+      `Период отчёта (${formatIsoDateRu(dateFrom)}–${formatIsoDateRu(dateTo)}) не может быть в будущем (сегодня по Asia/Almaty: ${formatIsoDateRu(todayAlmaty)}).`,
     );
   }
 
@@ -424,22 +576,17 @@ function validatePeriodRange(
 }
 
 /**
- * Пытается извлечь диапазон или одиночную дату из строки с помощью переданной пары регулярных выражений.
+ * Приоритет 1: ищет диапазон дат (цифрами или словами, с «-»/«–»/«—» или «с … по …»).
  */
-function tryParsePeriodPair(
-  rawText: string,
-  rangeRe: RegExp,
-  singleRe: RegExp,
+function matchRangePeriod(
+  text: string,
+  allowBarePrefix: boolean,
 ): { dateFrom: string; dateTo: string } | null {
-  const text = normalizePeriodText(rawText);
-  if (!text) {
-    return null;
-  }
-
-  const rangeMatch = rangeRe.exec(text);
-  if (rangeMatch) {
-    const dateFrom = parseRuDateToIso(rangeMatch[1]);
-    const dateTo = parseRuDateToIso(rangeMatch[2]);
+  const fullRe = allowBarePrefix ? CAPTION_RANGE_FULL_RE : HEADER_RANGE_FULL_RE;
+  const fullMatch = fullRe.exec(text);
+  if (fullMatch) {
+    const dateFrom = parseFlexibleDateTokenToIso(fullMatch[1]);
+    const dateTo = parseFlexibleDateTokenToIso(fullMatch[2]);
     if (!dateFrom || !dateTo) {
       throw new OgfImportError(
         `Некорректная дата периода в тексте «${truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN)}».`,
@@ -448,18 +595,172 @@ function tryParsePeriodPair(
     return { dateFrom, dateTo };
   }
 
-  const singleMatch = singleRe.exec(text);
-  if (singleMatch) {
-    const date = parseRuDateToIso(singleMatch[1]);
-    if (!date) {
+  const compactMonthRe = allowBarePrefix
+    ? CAPTION_RANGE_COMPACT_MONTH_RE
+    : HEADER_RANGE_COMPACT_MONTH_RE;
+  const compactMonthMatch = compactMonthRe.exec(text);
+  if (compactMonthMatch) {
+    const year = Number(compactMonthMatch[5]);
+    const m1 = RU_MONTHS[compactMonthMatch[2].toLowerCase()];
+    const m2 = RU_MONTHS[compactMonthMatch[4].toLowerCase()];
+    const dateFrom = m1 ? buildValidIsoDate(year, m1, Number(compactMonthMatch[1])) : null;
+    const dateTo = m2 ? buildValidIsoDate(year, m2, Number(compactMonthMatch[3])) : null;
+    if (!dateFrom || !dateTo) {
       throw new OgfImportError(
         `Некорректная дата периода в тексте «${truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN)}».`,
       );
     }
-    return { dateFrom: date, dateTo: date };
+    return { dateFrom, dateTo };
+  }
+
+  const sameMonthRe = allowBarePrefix
+    ? CAPTION_RANGE_SAME_MONTH_RE
+    : HEADER_RANGE_SAME_MONTH_RE;
+  const sameMonthMatch = sameMonthRe.exec(text);
+  if (sameMonthMatch) {
+    const year = Number(sameMonthMatch[4]);
+    const month = RU_MONTHS[sameMonthMatch[3].toLowerCase()];
+    const dateFrom = month ? buildValidIsoDate(year, month, Number(sameMonthMatch[1])) : null;
+    const dateTo = month ? buildValidIsoDate(year, month, Number(sameMonthMatch[2])) : null;
+    if (!dateFrom || !dateTo) {
+      throw new OgfImportError(
+        `Некорректная дата периода в тексте «${truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN)}».`,
+      );
+    }
+    return { dateFrom, dateTo };
   }
 
   return null;
+}
+
+/**
+ * Приоритет 2: ищет одну дату (словами или цифрами).
+ */
+function matchSingleDatePeriod(
+  text: string,
+  allowBarePrefix: boolean,
+): { dateFrom: string; dateTo: string } | null {
+  const re = allowBarePrefix ? CAPTION_SINGLE_DATE_RE : HEADER_SINGLE_DATE_RE;
+  const match = re.exec(text);
+  if (!match) {
+    return null;
+  }
+
+  const date = parseFlexibleDateTokenToIso(match[1]);
+  if (!date) {
+    throw new OgfImportError(
+      `Некорректная дата периода в тексте «${truncateLabel(text, MAX_DIAGNOSTIC_CELL_LEN)}».`,
+    );
+  }
+  return { dateFrom: date, dateTo: date };
+}
+
+/**
+ * Приоритет 3: ищет месяц, квартал, полугодие, «N месяцев» или год целиком.
+ */
+function matchSummaryPeriod(
+  text: string,
+  allowBarePrefix: boolean,
+): { dateFrom: string; dateTo: string } | null {
+  // 3.1 Месяц: «за Декабрь 2026 г.» -> 01.12.2026–31.12.2026
+  const monthRe = allowBarePrefix ? CAPTION_MONTH_RE : HEADER_MONTH_RE;
+  const monthMatch = monthRe.exec(text);
+  if (monthMatch) {
+    const month = RU_MONTHS[monthMatch[1].toLowerCase()];
+    const year = Number(monthMatch[2]);
+    if (month && year >= 1900 && year <= 2100) {
+      const dateFrom = buildValidIsoDate(year, month, 1);
+      const dateTo = buildValidIsoDate(year, month, getLastDayOfMonth(year, month));
+      if (dateFrom && dateTo) {
+        return { dateFrom, dateTo };
+      }
+    }
+  }
+
+  // 3.2 Квартал: «за 4 квартал 2026 г.» -> 01.10.2026–31.12.2026
+  const quarterRe = allowBarePrefix ? CAPTION_QUARTER_RE : HEADER_QUARTER_RE;
+  const quarterMatch = quarterRe.exec(text);
+  if (quarterMatch) {
+    const quarter = parseOrdinalToken(quarterMatch[1]);
+    const year = Number(quarterMatch[2]);
+    if (quarter >= 1 && quarter <= 4 && year >= 1900 && year <= 2100) {
+      const startMonth = (quarter - 1) * 3 + 1;
+      const endMonth = startMonth + 2;
+      const dateFrom = buildValidIsoDate(year, startMonth, 1);
+      const dateTo = buildValidIsoDate(year, endMonth, getLastDayOfMonth(year, endMonth));
+      if (dateFrom && dateTo) {
+        return { dateFrom, dateTo };
+      }
+    }
+  }
+
+  // 3.3 Полугодие: «за 2 полугодие 2026 г.» -> 01.07.2026–31.12.2026
+  const halfRe = allowBarePrefix ? CAPTION_HALF_YEAR_RE : HEADER_HALF_YEAR_RE;
+  const halfMatch = halfRe.exec(text);
+  if (halfMatch) {
+    const half = parseOrdinalToken(halfMatch[1]);
+    const year = Number(halfMatch[2]);
+    if ((half === 1 || half === 2) && year >= 1900 && year <= 2100) {
+      const startMonth = half === 1 ? 1 : 7;
+      const endMonth = half === 1 ? 6 : 12;
+      const dateFrom = buildValidIsoDate(year, startMonth, 1);
+      const dateTo = buildValidIsoDate(year, endMonth, getLastDayOfMonth(year, endMonth));
+      if (dateFrom && dateTo) {
+        return { dateFrom, dateTo };
+      }
+    }
+  }
+
+  // 3.4 N месяцев с начала года: «за 9 месяцев 2026 г.» -> 01.01.2026–30.09.2026
+  const nMonthsRe = allowBarePrefix ? CAPTION_N_MONTHS_RE : HEADER_N_MONTHS_RE;
+  const nMonthsMatch = nMonthsRe.exec(text);
+  if (nMonthsMatch) {
+    const monthsCount = Number(nMonthsMatch[1]);
+    const year = Number(nMonthsMatch[2]);
+    if (monthsCount >= 1 && monthsCount <= 12 && year >= 1900 && year <= 2100) {
+      const dateFrom = buildValidIsoDate(year, 1, 1);
+      const dateTo = buildValidIsoDate(year, monthsCount, getLastDayOfMonth(year, monthsCount));
+      if (dateFrom && dateTo) {
+        return { dateFrom, dateTo };
+      }
+    }
+  }
+
+  // 3.5 Год целиком: «за 2026 г.» -> 01.01.2026–31.12.2026
+  const yearRe = allowBarePrefix ? CAPTION_YEAR_RE : HEADER_YEAR_RE;
+  const yearMatch = yearRe.exec(text);
+  if (yearMatch) {
+    const year = Number(yearMatch[1]);
+    if (year >= 1900 && year <= 2100) {
+      const dateFrom = buildValidIsoDate(year, 1, 1);
+      const dateTo = buildValidIsoDate(year, 12, 31);
+      if (dateFrom && dateTo) {
+        return { dateFrom, dateTo };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Разбирает период отчёта из одной строки текста с соблюдением приоритета:
+ * 1) диапазон, 2) одна дата, 3) месяц / квартал / полугодие / N месяцев / год.
+ */
+export function parseOgfPeriodFromText(
+  rawText: string,
+  allowBarePrefix = false,
+): { dateFrom: string; dateTo: string } | null {
+  const text = normalizePeriodText(rawText);
+  if (!text) {
+    return null;
+  }
+
+  return (
+    matchRangePeriod(text, allowBarePrefix) ??
+    matchSingleDatePeriod(text, allowBarePrefix) ??
+    matchSummaryPeriod(text, allowBarePrefix)
+  );
 }
 
 /**
@@ -543,10 +844,35 @@ function collectTopWorksheetTexts(
 }
 
 /**
- * Ищет период отчёта по приоритетам:
- * 1) в первых 12 строках листа (во всех ячейках и объединённых строках) по слову «за» + дата/диапазон;
- * 2) если слова «за» с датой нет — по строке отбора вида «Период ...»;
- * 3) если в файле не найдено — из подписи к документу (caption).
+ * Запускает один проход поиска периода заданным матчером по всем ячейкам (и склеенным строкам) шапки.
+ */
+function findInTopRows(
+  rows: Array<{ rowNumber: number; cellTexts: string[]; rowText: string }>,
+  matcher: (text: string) => { dateFrom: string; dateTo: string } | null,
+): { dateFrom: string; dateTo: string } | null {
+  for (const rowEntry of rows) {
+    for (const cellText of rowEntry.cellTexts) {
+      const parsed = matcher(cellText);
+      if (parsed) {
+        return parsed;
+      }
+    }
+    if (rowEntry.rowText) {
+      const parsedFromRow = matcher(rowEntry.rowText);
+      if (parsedFromRow) {
+        return parsedFromRow;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Ищет период отчёта в первых 12 строках листа по строгому приоритету:
+ * 1) диапазон дат (цифрами или словами, включая «с … по …»);
+ * 2) одна дата (словами или цифрами);
+ * 3) крупный период (месяц, квартал, полугодие, N месяцев, год);
+ * 4) запасной разбор подписи (caption) к файлу.
  */
 function extractReportPeriod(
   worksheet: ExcelJS.Worksheet,
@@ -560,76 +886,33 @@ function extractReportPeriod(
     TOP_PERIOD_SCAN_ROWS,
   );
 
-  // Шаг 1: поиск по слову «за» + дата/диапазон в первых 12 строках во всех ячейках
-  for (const rowEntry of rows) {
-    for (const cellText of rowEntry.cellTexts) {
-      const parsed = tryParsePeriodPair(cellText, ZA_RANGE_RE, ZA_SINGLE_RE);
-      if (parsed) {
-        return validatePeriodRange(parsed.dateFrom, parsed.dateTo, now);
-      }
-    }
-    // Если «за» и дата попали в соседние ячейки одной строки
-    if (rowEntry.rowText) {
-      const parsedFromRow = tryParsePeriodPair(
-        rowEntry.rowText,
-        ZA_RANGE_RE,
-        ZA_SINGLE_RE,
-      );
-      if (parsedFromRow) {
-        return validatePeriodRange(
-          parsedFromRow.dateFrom,
-          parsedFromRow.dateTo,
-          now,
-        );
-      }
-    }
+  // Шаг 1: диапазон дат в первых 12 строках
+  const rangeRes = findInTopRows(rows, (text) => matchRangePeriod(text, false));
+  if (rangeRes) {
+    return validatePeriodRange(rangeRes.dateFrom, rangeRes.dateTo, now);
   }
 
-  // Шаг 2: поиск по строке отбора вида «Период ...» в первых 12 строках
-  for (const rowEntry of rows) {
-    for (const cellText of rowEntry.cellTexts) {
-      const parsed = tryParsePeriodPair(
-        cellText,
-        PERIOD_RANGE_RE,
-        PERIOD_SINGLE_RE,
-      );
-      if (parsed) {
-        return validatePeriodRange(parsed.dateFrom, parsed.dateTo, now);
-      }
-    }
-    if (rowEntry.rowText) {
-      const parsedFromRow = tryParsePeriodPair(
-        rowEntry.rowText,
-        PERIOD_RANGE_RE,
-        PERIOD_SINGLE_RE,
-      );
-      if (parsedFromRow) {
-        return validatePeriodRange(
-          parsedFromRow.dateFrom,
-          parsedFromRow.dateTo,
-          now,
-        );
-      }
-    }
+  // Шаг 2: одна дата в первых 12 строках
+  const singleRes = findInTopRows(rows, (text) => matchSingleDatePeriod(text, false));
+  if (singleRes) {
+    return validatePeriodRange(singleRes.dateFrom, singleRes.dateTo, now);
   }
 
-  // Шаг 3: запасной разбор даты или диапазона из подписи (caption) к файлу
+  // Шаг 3: месяц / квартал / полугодие / N месяцев / год в первых 12 строках
+  const summaryRes = findInTopRows(rows, (text) => matchSummaryPeriod(text, false));
+  if (summaryRes) {
+    return validatePeriodRange(summaryRes.dateFrom, summaryRes.dateTo, now);
+  }
+
+  // Шаг 4: запасной разбор периода из подписи (caption) к файлу
   if (options.caption) {
-    const parsedFromCaption = tryParsePeriodPair(
-      options.caption,
-      CAPTION_RANGE_RE,
-      CAPTION_SINGLE_RE,
-    );
-    if (parsedFromCaption) {
-      return validatePeriodRange(
-        parsedFromCaption.dateFrom,
-        parsedFromCaption.dateTo,
-        now,
-      );
+    const captionRes = parseOgfPeriodFromText(options.caption, true);
+    if (captionRes) {
+      return validatePeriodRange(captionRes.dateFrom, captionRes.dateTo, now);
     }
   }
 
-  // Шаг 4: период нигде не найден — возвращаем админу первые 5 непустых ячеек и подсказку про подпись
+  // Шаг 5: период не найден — возвращаем админу первые 5 непустых ячеек и подсказку про подпись
   const cellsPreview =
     firstFiveCells.length > 0
       ? firstFiveCells.map((text, idx) => `${idx + 1}. «${text}»`).join('\n')
@@ -1308,10 +1591,8 @@ export function formatOgfUploadReport(
   report: OgfImportReport,
   dbResult: { replaced: boolean; overlapped_periods?: string },
 ): string {
-  const periodStr =
-    report.dateFrom === report.dateTo
-      ? formatIsoDateRu(report.dateFrom)
-      : `${formatIsoDateRu(report.dateFrom)} – ${formatIsoDateRu(report.dateTo)}`;
+  const periodDays = countPeriodDaysInclusive(report.dateFrom, report.dateTo);
+  const periodStr = `${formatIsoDateRu(report.dateFrom)}–${formatIsoDateRu(report.dateTo)} (${periodDays} дн.)`;
 
   let totalsLine: string;
   if (!report.totalsCheck.totalRowFound) {

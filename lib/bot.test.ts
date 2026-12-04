@@ -688,6 +688,8 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'ogf_grant',
       'ogf_revoke',
       'ogf_days',
+      'ogf_reports',
+      'ogf_delete',
       'undo',
       'refresh',
     ],
@@ -2388,7 +2390,7 @@ test('ogfImport parses 1C Material Statement xlsx with merged cells, cleans cate
   assert.equal(singleParsed.dateTo, '2026-12-03');
 
   const reportStr = formatOgfUploadReport(parsed, { replaced: true });
-  assert.match(reportStr, /01\.12\.2026 – 03\.12\.2026/);
+  assert.match(reportStr, /• Период: 01\.12\.2026–03\.12\.2026 \(3 дн\.\)/);
   assert.match(reportStr, /Позиций: 2/);
   assert.match(reportStr, /Пропущено нетоварных строк: 4/);
   assert.match(reportStr, /✅ сошлись/);
@@ -3866,7 +3868,7 @@ test('OGF period extraction: single-day, all top-12 cells, Период row, cap
   assert.deepEqual(savedPeriods, [
     { dateFrom: '2026-12-03', dateTo: '2026-12-03' },
   ]);
-  assert.match(String(calls.at(-1)?.payload.text), /• Период: 03\.12\.2026/);
+  assert.match(String(calls.at(-1)?.payload.text), /• Период: 03\.12\.2026–03\.12\.2026 \(1 дн\.\)/);
 });
 
 test('OGF parser rejects merged group/total rows, checks Итого totals & skipped count, and formats NBSP + <1 day supply', async () => {
@@ -4058,6 +4060,283 @@ test('OGF parser rejects merged group/total rows, checks Итого totals & ski
     endDateIso: '2026-12-03',
   });
   assert.match(statsLessOneDay.text, /хватит меньше чем на 1 дн\./);
+});
+
+test('OGF period word/summary formats, priority rules, /ogf_reports & /ogf_delete confirmation flow', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const {
+    formatIsoDateRu,
+    formatOgfUploadReport,
+    parseOgfPeriodFromText,
+    parseOgfXlsxFile,
+  } = await import('./ogfImport');
+
+  // 1. Все форматы заголовка 1С из таблицы README (словами, с…по, цифры, месяц, квартал, полугодие, 9 мес., год)
+  const formatCases: Array<[string, string, string]> = [
+    ['Материальная ведомость за 3 декабря 2026 г. по счетам: 1311', '2026-12-03', '2026-12-03'],
+    ['Материальная ведомость за 03 декабря 2026 года', '2026-12-03', '2026-12-03'],
+    ['Материальная ведомость за 1 декабря 2026 г. - 3 декабря 2026 г.', '2026-12-01', '2026-12-03'],
+    ['Материальная ведомость с 1 декабря 2026 г. по 3 декабря 2026 г.', '2026-12-01', '2026-12-03'],
+    ['Материальная ведомость за 01.12.2026 - 03.12.2026', '2026-12-01', '2026-12-03'],
+    ['Материальная ведомость за 03.12.2026', '2026-12-03', '2026-12-03'],
+    ['Материальная ведомость за Декабрь 2026 г.', '2026-12-01', '2026-12-31'],
+    ['Материальная ведомость за 4 квартал 2026 г.', '2026-10-01', '2026-12-31'],
+    ['Материальная ведомость за 2 полугодие 2026 г.', '2026-07-01', '2026-12-31'],
+    ['Материальная ведомость за 9 месяцев 2026 г.', '2026-01-01', '2026-09-30'],
+    ['Материальная ведомость за 2026 г.', '2026-01-01', '2026-12-31'],
+  ];
+
+  for (const [headerText, expectedFrom, expectedTo] of formatCases) {
+    const parsed = parseOgfPeriodFromText(headerText);
+    assert.ok(parsed, `Не распознан заголовок: ${headerText}`);
+    assert.equal(parsed.dateFrom, expectedFrom, `dateFrom для: ${headerText}`);
+    assert.equal(parsed.dateTo, expectedTo, `dateTo для: ${headerText}`);
+  }
+
+  // Проверка всех 12 месяцев в родительном падеже, неразрывных пробелов и разного регистра
+  const genitiveMonths = [
+    ['15 ЯНВАРЯ 2026 г.', '2026-01-15'],
+    ['28\u00A0февраля\u00A02026\u00A0года', '2026-02-28'],
+    ['5 Марта 2026 г.', '2026-03-05'],
+    ['10 апреля 2026 г.', '2026-04-10'],
+    ['1 мая 2026 г.', '2026-05-01'],
+    ['30 июня 2026 г.', '2026-06-30'],
+    ['7 июля 2026 г.', '2026-07-07'],
+    ['19 августа 2026 г.', '2026-08-19'],
+    ['2 сентября 2026 г.', '2026-09-02'],
+    ['31 октября 2026 г.', '2026-10-31'],
+    ['11 ноября 2026 г.', '2026-11-11'],
+    ['3 декабря 2026 г.', '2026-12-03'],
+  ] as const;
+  for (const [token, expectedIso] of genitiveMonths) {
+    const parsed = parseOgfPeriodFromText(`Ведомость   за   ${token}  по счетам: 1311`);
+    assert.deepEqual(parsed, { dateFrom: expectedIso, dateTo: expectedIso });
+  }
+
+  // 2. Разбор реального .xlsx с заголовком «Материальная ведомость за 3 декабря 2026 г. по счетам: 1311»
+  // и проверка приоритета: диапазон (в другой ячейке) > одна дата > месяц/квартал/год
+  async function buildHeaderOgfXlsx(setupTop: (ws: import('exceljs').Worksheet) => void): Promise<Buffer> {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Лист1');
+    setupTop(ws);
+    const h = ws.getRow(13);
+    h.getCell(2).value = 'Номенклатура';
+    h.getCell(6).value = 'Код';
+    h.getCell(7).value = 'Ед.изм.';
+    h.getCell(11).value = 'Начальный остаток';
+    h.getCell(13).value = 'Итого приход';
+    h.getCell(15).value = 'Итого расход';
+    h.getCell(18).value = 'Конечный остаток';
+    const sh = ws.getRow(14);
+    sh.getCell(11).value = 'Количество';
+    sh.getCell(12).value = 'Сумма';
+    sh.getCell(13).value = 'Количество';
+    sh.getCell(14).value = 'Сумма';
+    sh.getCell(15).value = 'Количество';
+    sh.getCell(16).value = 'Сумма';
+    sh.getCell(18).value = 'Количество';
+    sh.getCell(19).value = 'Сумма';
+    const d = ws.getRow(15);
+    d.getCell(2).value = 'Натрия хлорид 0,9%';
+    d.getCell(6).value = '00000048975';
+    d.getCell(7).value = 'фл';
+    d.getCell(11).value = 10;
+    d.getCell(12).value = 100;
+    d.getCell(18).value = 10;
+    d.getCell(19).value = 100;
+    return Buffer.from(await wb.xlsx.writeBuffer());
+  }
+
+  const wordSingleBuf = await buildHeaderOgfXlsx((ws) => {
+    ws.getCell('A2').value = 'Материальная\u00A0ведомость за\u00A03 декабря 2026 г. по счетам: 1311';
+    ws.mergeCells('A2:G2');
+    ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  const wordSingleReport = await parseOgfXlsxFile(wordSingleBuf, 'Отделение ОГФ', {
+    now: new Date('2026-12-03T12:00:00+05:00'),
+  });
+  assert.equal(wordSingleReport.dateFrom, '2026-12-03');
+  assert.equal(wordSingleReport.dateTo, '2026-12-03');
+  const uploadMsg = formatOgfUploadReport(wordSingleReport, { replaced: false });
+  assert.match(uploadMsg, /• Период: 03\.12\.2026–03\.12\.2026 \(1 дн\.\)/);
+
+  // Приоритет: в строке 2 указан год «за 2026 г.», в строке 3 — одна дата, в строке 10 — диапазон -> должен победить диапазон
+  const priorityBuf = await buildHeaderOgfXlsx((ws) => {
+    ws.getCell('A2').value = 'Ведомость за 2026 г.';
+    ws.getCell('B3').value = 'Материальная ведомость за 3 декабря 2026 г.';
+    ws.getCell('C10').value = 'Период с 1 декабря 2026 г. по 3 декабря 2026 г.';
+    ws.getCell('A11').value = 'Склад Равно "Отделение ОГФ"';
+  });
+  const priorityReport = await parseOgfXlsxFile(priorityBuf, 'Отделение ОГФ', {
+    now: new Date('2026-12-03T12:00:00+05:00'),
+  });
+  assert.equal(formatIsoDateRu(priorityReport.dateFrom), '01.12.2026');
+  assert.equal(formatIsoDateRu(priorityReport.dateTo), '03.12.2026');
+
+  // 3. Команды админа /ogf_reports и /ogf_delete N (с подтверждением кнопкой «Да, удалить»)
+  const config = makeTestConfig({ adminIds: [1001] });
+  const accessStore = new InMemoryAccessStore();
+  await accessStore.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await accessStore.setUserOgfAccess({ telegramId: 5001, ogfAccess: true });
+
+  const storedReports = [
+    {
+      id: 7,
+      date_from: '2026-12-01',
+      date_to: '2026-12-03',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-12-03T03:00:00.000Z', // 08:00 Asia/Almaty
+      items_count: 145,
+    },
+    {
+      id: 8,
+      date_from: '2026-12-04',
+      date_to: '2026-12-04',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-12-04T04:15:00.000Z', // 09:15 Asia/Almaty
+      items_count: 150,
+    },
+  ];
+  const ledgerRowsByReport = new Map<number, number>([
+    [7, 145],
+    [8, 150],
+  ]);
+
+  const bot = createBot(
+    config,
+    { store: accessStore },
+    {
+      ogf: {
+        async saveReport() {
+          throw new Error('not used');
+        },
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardEntry() {
+          return null;
+        },
+        async setSearchMode() {},
+        async saveOgfUserState() {},
+        async getLowDays() {
+          return 7;
+        },
+        async setLowDays() {},
+        async getConsumption() {
+          return [];
+        },
+        async listCategories() {
+          return [];
+        },
+        async getDaily() {
+          return [];
+        },
+        async searchAllItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getStatsItemMeta() {
+          return null;
+        },
+        async saveOgfStatsUserState() {},
+        async listReports() {
+          return [...storedReports].sort((a, b) => b.id - a.id);
+        },
+        async getReportById(id) {
+          return storedReports.find((r) => r.id === id) ?? null;
+        },
+        async deleteReport(id) {
+          const idx = storedReports.findIndex((r) => r.id === id);
+          if (idx === -1) return null;
+          const [removed] = storedReports.splice(idx, 1);
+          ledgerRowsByReport.delete(id); // имитация ON DELETE CASCADE
+          return removed;
+        },
+      },
+    },
+  );
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // Обычный пользователь даже с ogf_access не имеет доступа к /ogf_reports и /ogf_delete
+  await bot.handleUpdate(makeMessageUpdate(950, 5001, '/ogf_reports'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/i);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(951, 5001, '/ogf_delete 7'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/i);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(952, 5001, 'ogfdel:yes:7'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/i);
+  assert.equal(storedReports.length, 2);
+
+  // Админ запрашивает /ogf_reports
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(953, 1001, '/ogf_reports'));
+  const reportsListText = String(calls.at(-1)?.payload.text);
+  assert.match(reportsListText, /<b>№8<\/b> · 04\.12\.2026–04\.12\.2026 \(1 дн\.\) · 150 поз\. · 04\.12\.2026 09:15/);
+  assert.match(reportsListText, /<b>№7<\/b> · 01\.12\.2026–03\.12\.2026 \(3 дн\.\) · 145 поз\. · 03\.12\.2026 08:00/);
+
+  // Неверный аргумент / несуществующий номер
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(954, 1001, '/ogf_delete'));
+  assert.match(String(calls.at(-1)?.payload.text), /Пример: \/ogf_delete/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(955, 1001, '/ogf_delete 999'));
+  assert.match(String(calls.at(-1)?.payload.text), /№999 не найден/);
+
+  // Отмена удаления по кнопке «Отмена» сохраняет отчёт
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(956, 1001, '/ogf_delete 7'));
+  const confirmPayload = calls.at(-1)?.payload as {
+    text: string;
+    reply_markup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> };
+  };
+  assert.match(confirmPayload.text, /Удалить отчёт ОГФ <b>№7<\/b>\?/);
+  const confirmButtons = confirmPayload.reply_markup?.inline_keyboard.flat() ?? [];
+  assert.deepEqual(
+    confirmButtons.map((b) => ({ text: b.text, data: b.callback_data })),
+    [
+      { text: 'Да, удалить', data: 'ogfdel:yes:7' },
+      { text: 'Отмена', data: 'ogfdel:no:7' },
+    ],
+  );
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(957, 1001, 'ogfdel:no:7'));
+  assert.match(String(calls.find((c) => c.method === 'editMessageText')?.payload.text), /отменено/);
+  assert.equal(storedReports.length, 2);
+
+  // Подтверждение кнопкой «Да, удалить» удаляет отчёт и каскадно его ledger
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(958, 1001, 'ogfdel:yes:7'));
+  assert.match(
+    String(calls.find((c) => c.method === 'editMessageText')?.payload.text),
+    /Отчёт ОГФ <b>№7<\/b> \(01\.12\.2026–03\.12\.2026, 3 дн\., 145 поз\.\) удалён/,
+  );
+  assert.equal(storedReports.length, 1);
+  assert.equal(ledgerRowsByReport.has(7), false);
 });
 
 

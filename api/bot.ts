@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { Bot, InputFile, type Context } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import type { Update } from 'grammy/types';
 import {
   hasOgfAccess,
@@ -17,6 +17,7 @@ import {
 } from '../lib/botProfile';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../lib/config';
 import {
+  deleteOgfReport,
   formatSafeDbErrorForAdmin,
   getBotUser,
   getDigestDays,
@@ -26,10 +27,12 @@ import {
   getOgfConsumption,
   getOgfDaily,
   getOgfLowDays,
+  getOgfReportById,
   getOgfStatsItemMeta,
   getStockCardRows,
   getUserState,
   listOgfCategories,
+  listOgfReports,
   replaceStock,
   saveOgfReport,
   saveOgfStatsUserState,
@@ -43,6 +46,7 @@ import {
   subscribeUser,
   toggleSubscriber,
   unsubscribeUser,
+  type OgfReportSummary,
   type ReplaceStockResult,
   type SaveOgfReportResult,
   type SearchItemsPage,
@@ -62,6 +66,8 @@ import {
   buildOgfPeriodExcelBuffer,
 } from '../lib/ogfExcel';
 import {
+  countPeriodDaysInclusive,
+  formatIsoDateRu,
   formatOgfUploadReport,
   OgfImportError,
   parseOgfXlsxFile,
@@ -183,6 +189,9 @@ export interface OgfBotStore {
     lastQuery: string;
     lastPage?: number;
   }): Promise<void>;
+  listReports?(limit?: number): Promise<OgfReportSummary[]>;
+  getReportById?(id: number): Promise<OgfReportSummary | null>;
+  deleteReport?(id: number): Promise<OgfReportSummary | null>;
 }
 
 export interface BotDependencies {
@@ -236,7 +245,54 @@ const defaultOgfStore: OgfBotStore = {
   searchAllItems: (params) => searchOgfAllItems(params),
   getStatsItemMeta: (code) => getOgfStatsItemMeta(code),
   saveOgfStatsUserState: (params) => saveOgfStatsUserState(params),
+  listReports: (limit) => listOgfReports(limit),
+  getReportById: (id) => getOgfReportById(id),
+  deleteReport: (id) => deleteOgfReport(id),
 };
+
+/**
+ * Форматирует UTC/timestamptz строку в ДД.ММ.ГГГГ ЧЧ:ММ по часовому поясу Asia/Almaty.
+ */
+function formatAlmatyDateTimeRu(rawIso: string): string {
+  const date = new Date(rawIso);
+  if (Number.isNaN(date.getTime())) {
+    return rawIso;
+  }
+  const parts = new Intl.DateTimeFormat('ru-RU', {
+    timeZone: 'Asia/Almaty',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const byType = new Map(parts.map((p) => [p.type, p.value]));
+  const dd = byType.get('day') ?? '01';
+  const mm = byType.get('month') ?? '01';
+  const yyyy = byType.get('year') ?? '1970';
+  const hh = byType.get('hour') ?? '00';
+  const min = byType.get('minute') ?? '00';
+  return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
+}
+
+/**
+ * Разбирает положительный номер отчёта из аргумента команды /ogf_delete N.
+ */
+function parseOgfReportIdArg(text: string | undefined): number | null {
+  if (!text) {
+    return null;
+  }
+  const parts = text.trim().split(/\s+/);
+  if (parts.length !== 2 || !/^\d+$/.test(parts[1])) {
+    return null;
+  }
+  const parsed = Number(parts[1]);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return null;
+  }
+  return parsed;
+}
 
 /**
  * Скачивает документ из Telegram Bot API с проверкой размера до 20 МБ.
@@ -617,6 +673,164 @@ export function createBot(
     } catch (error) {
       console.error('Ошибка сохранения ogf_low_days (/ogf_days):', error);
       await ctx.reply('Не удалось сохранить настройку ОГФ. Попробуйте позже.');
+    }
+  });
+
+  // Команда админа /ogf_reports — список загруженных отчётов ОГФ
+  bot.command('ogf_reports', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    try {
+      const listFn = ogfStore.listReports ?? ((lim?: number) => listOgfReports(lim));
+      const reports = await listFn(50);
+      if (reports.length === 0) {
+        await ctx.reply('Загруженных отчётов ОГФ пока нет.');
+        return;
+      }
+
+      const header = `<b>Загруженные отчёты ОГФ (${reports.length}):</b>\n`;
+      const footer = '\n\nДля удаления отчёта отправьте <code>/ogf_delete номер</code>';
+      const chunks: string[] = [];
+      let current = header;
+
+      for (const report of reports) {
+        const days = countPeriodDaysInclusive(report.date_from, report.date_to);
+        const periodStr = `${formatIsoDateRu(report.date_from)}–${formatIsoDateRu(report.date_to)}`;
+        const uploadedStr = formatAlmatyDateTimeRu(report.uploaded_at);
+        const line = `• <b>№${report.id}</b> · ${periodStr} (${days} дн.) · ${report.items_count} поз. · ${uploadedStr}`;
+
+        if (current.length + line.length + 2 > 3950) {
+          chunks.push(current);
+          current = line;
+        } else {
+          current += `\n${line}`;
+        }
+      }
+
+      if (current.length + footer.length <= 4096) {
+        current += footer;
+        chunks.push(current);
+      } else {
+        chunks.push(current, footer.trim());
+      }
+
+      for (const chunk of chunks) {
+        await ctx.reply(chunk, { parse_mode: 'HTML' });
+      }
+    } catch (error) {
+      console.error('Ошибка получения списка отчётов ОГФ (/ogf_reports):', error);
+      await ctx.reply('Не удалось загрузить список отчётов ОГФ. Попробуйте позже.');
+    }
+  });
+
+  // Команда админа /ogf_delete N — запрос подтверждения удаления отчёта ОГФ
+  bot.command('ogf_delete', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    const reportId = parseOgfReportIdArg(ctx.message?.text);
+    if (reportId === null) {
+      await ctx.reply(
+        'Укажите номер отчёта из списка /ogf_reports. Пример: /ogf_delete 3',
+      );
+      return;
+    }
+
+    try {
+      const getByIdFn =
+        ogfStore.getReportById ?? ((id: number) => getOgfReportById(id));
+      const report = await getByIdFn(reportId);
+      if (!report) {
+        await ctx.reply(`Отчёт ОГФ №${reportId} не найден.`);
+        return;
+      }
+
+      const days = countPeriodDaysInclusive(report.date_from, report.date_to);
+      const periodStr = `${formatIsoDateRu(report.date_from)}–${formatIsoDateRu(report.date_to)}`;
+      const uploadedStr = formatAlmatyDateTimeRu(report.uploaded_at);
+
+      const confirmKeyboard = new InlineKeyboard()
+        .text('Да, удалить', `ogfdel:yes:${report.id}`)
+        .text('Отмена', `ogfdel:no:${report.id}`);
+
+      await ctx.reply(
+        [
+          `Удалить отчёт ОГФ <b>№${report.id}</b>?`,
+          `• Период: ${periodStr} (${days} дн.)`,
+          `• Позиций: ${report.items_count}`,
+          `• Загружен: ${uploadedStr}`,
+          '',
+          'Связанные строки позиций (ogf_ledger) будут удалены каскадно.',
+        ].join('\n'),
+        {
+          parse_mode: 'HTML',
+          reply_markup: confirmKeyboard,
+        },
+      );
+    } catch (error) {
+      console.error('Ошибка подготовки удаления отчёта ОГФ (/ogf_delete):', error);
+      await ctx.reply('Не удалось найти отчёт ОГФ для удаления. Попробуйте позже.');
+    }
+  });
+
+  // Подтверждение или отмена удаления отчёта ОГФ администратором: ogfdel:(yes|no):<id>
+  bot.callbackQuery(/^ogfdel:(yes|no):(\d+)$/, async (ctx) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'Эта операция доступна только администраторам.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const action = ctx.match[1];
+    const reportId = Number(ctx.match[2]);
+
+    if (action === 'no') {
+      await ctx.editMessageText('Удаление отчёта ОГФ отменено.').catch(async () => {
+        await ctx.reply('Удаление отчёта ОГФ отменено.');
+      });
+      await ctx.answerCallbackQuery({ text: 'Отменено' }).catch(() => {});
+      return;
+    }
+
+    try {
+      const deleteFn = ogfStore.deleteReport ?? ((id: number) => deleteOgfReport(id));
+      const deleted = await deleteFn(reportId);
+      if (!deleted) {
+        const notFoundMsg = `Отчёт ОГФ №${reportId} не найден или уже был удалён.`;
+        await ctx.editMessageText(notFoundMsg).catch(async () => {
+          await ctx.reply(notFoundMsg);
+        });
+        await ctx.answerCallbackQuery({ text: 'Отчёт не найден' }).catch(() => {});
+        return;
+      }
+
+      const days = countPeriodDaysInclusive(deleted.date_from, deleted.date_to);
+      const periodStr = `${formatIsoDateRu(deleted.date_from)}–${formatIsoDateRu(deleted.date_to)}`;
+      const deletedMsg = `Отчёт ОГФ <b>№${deleted.id}</b> (${periodStr}, ${days} дн., ${deleted.items_count} поз.) удалён.`;
+
+      await ctx
+        .editMessageText(deletedMsg, { parse_mode: 'HTML' })
+        .catch(async () => {
+          await ctx.reply(deletedMsg, { parse_mode: 'HTML' });
+        });
+      await ctx.answerCallbackQuery({ text: 'Отчёт удалён' }).catch(() => {});
+    } catch (error) {
+      console.error('Ошибка каскадного удаления отчёта ОГФ (ogfdel:yes):', error);
+      await ctx
+        .answerCallbackQuery({
+          text: 'Не удалось удалить отчёт ОГФ. Попробуйте позже.',
+          show_alert: true,
+        })
+        .catch(() => {});
     }
   });
 
