@@ -4,7 +4,8 @@ import botHandler from '../api/bot';
 import digestHandler from '../api/cron/digest';
 
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = '0.0.0.0';
+// Слушаем только loopback 127.0.0.1 при локальном запуске; на Vercel .listen() не вызывается.
+const HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ
 
 /**

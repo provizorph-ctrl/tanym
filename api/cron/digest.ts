@@ -20,11 +20,14 @@ import {
 } from '../../lib/digest';
 import { evaluateOgfStaleReminder } from '../../lib/ogfSummary';
 import { DEFAULT_DIGEST_DAYS, getAlmatyTodayIso } from '../../lib/stockSearch';
+import { isTelegramBlockedError } from '../../lib/telegramErrors';
 
 export { getStaleDays, parseLastSyncTimestamp };
 
 const DIGEST_LAST_DATE_META_KEY = 'digest_last_date';
+const DIGEST_RETRY_STATE_META_KEY = 'digest_fail_attempts';
 const OGF_LAST_REMINDER_DATE_META_KEY = 'ogf_last_reminder_date';
+const MAX_DAILY_DIGEST_RETRIES = 3;
 const SEND_PAUSE_MS = 50;
 
 export interface DigestDependencies {
@@ -63,24 +66,20 @@ export interface DigestRunResult {
   ogfNotifiedAdmins?: number;
 }
 
-/**
- * Определяет ошибку Telegram 403 (бот заблокирован пользователем или аккаунт удалён).
- */
-export function isTelegramBlockedError(error: unknown): boolean {
-  if (error && typeof error === 'object') {
-    const rec = error as Record<string, unknown>;
-    if (rec.error_code === 403 || rec.status === 403 || rec.statusCode === 403) {
-      return true;
-    }
-  }
-  const msg = error instanceof Error ? error.message : String(error ?? '');
-  return /\b403\b|Forbidden: bot was blocked|Forbidden: user is deactivated/i.test(
-    msg,
-  );
-}
-
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseDigestRetryAttempts(raw: string | null, todayIso: string): number {
+  if (!raw) {
+    return 0;
+  }
+  const match = /^(\d{4}-\d{2}-\d{2}):(\d+)$/.exec(raw.trim());
+  if (!match || match[1] !== todayIso) {
+    return 0;
+  }
+  const parsed = Number(match[2]);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
 }
 
 function parseDigestDaysMeta(raw: string | null): number {
@@ -155,16 +154,19 @@ export async function runDigest(
   let lastSyncIso: string | null = null;
   let lastSyncFormatted: string | null = null;
   let digestDays = DEFAULT_DIGEST_DAYS;
+  let rawRetryState: string | null = null;
 
   try {
-    const [rawIso, rawFormatted, rawDays] = await Promise.all([
+    const [rawIso, rawFormatted, rawDays, rawRetry] = await Promise.all([
       getMeta('last_sync_iso'),
       getMeta('last_sync'),
       getMeta('digest_days'),
+      getMeta(DIGEST_RETRY_STATE_META_KEY),
     ]);
     lastSyncIso = rawIso;
     lastSyncFormatted = rawFormatted;
     digestDays = parseDigestDaysMeta(rawDays);
+    rawRetryState = rawRetry;
   } catch (error) {
     console.error('Ошибка чтения настроек meta при запуске рассылки:', error);
   }
@@ -239,17 +241,49 @@ export async function runDigest(
     }
   }
 
-  // Фиксируем дату рассылки, если рассылка прошла (или подписчиков нет), чтобы исключить дубли в этот день
+  const priorFailAttempts = parseDigestRetryAttempts(
+    rawRetryState,
+    todayAlmatyIso,
+  );
+
+  // Фиксируем дату рассылки, если рассылка прошла (или подписчиков нет), чтобы исключить дубли в этот день.
+  // Если все отправки упали (sent === 0), допускаем до MAX_DAILY_DIGEST_RETRIES попыток за день для ретрая
+  // временных сбоев, после чего фиксируем digest_last_date, чтобы исключить бесконечные повторы.
   if (eligibleRecipients.length === 0 || sent > 0) {
     try {
       await setMeta(DIGEST_LAST_DATE_META_KEY, todayAlmatyIso);
+      if (priorFailAttempts > 0) {
+        await setMeta(DIGEST_RETRY_STATE_META_KEY, '');
+      }
     } catch (error) {
       console.error('Не удалось сохранить digest_last_date в meta:', error);
+    }
+  } else {
+    const nextAttempts = priorFailAttempts + 1;
+    try {
+      await setMeta(
+        DIGEST_RETRY_STATE_META_KEY,
+        `${todayAlmatyIso}:${nextAttempts}`,
+      );
+      if (nextAttempts >= MAX_DAILY_DIGEST_RETRIES) {
+        console.error(
+          `Достигнут лимит (${MAX_DAILY_DIGEST_RETRIES}) неудачных попыток рассылки за ${todayAlmatyIso}; дальнейшие повторы сегодня остановлены.`,
+        );
+        await setMeta(DIGEST_LAST_DATE_META_KEY, todayAlmatyIso);
+      }
+    } catch (error) {
+      console.error(
+        'Не удалось обновить счётчик неудачных попыток рассылки в meta:',
+        error,
+      );
     }
   }
 
   let notifiedAdmins = 0;
-  if (report.staleDays !== null) {
+  if (
+    report.staleDays !== null &&
+    (eligibleRecipients.length === 0 || sent > 0 || priorFailAttempts === 0)
+  ) {
     const reminderText = `Данные не обновлялись ${report.staleDays} дней, пришлите свежий файл`;
     const outcomes = await Promise.allSettled(
       config.adminIds.map(async (adminId) => {

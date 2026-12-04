@@ -5268,6 +5268,64 @@ test('getOgfReportSummaryData и getOgfPreviousSingleDayHistory не обращ�
   assert.ok(ledgerOrderCols.includes('code'));
 });
 
+test('isTelegramBlockedError и защита cron от бесконечных повторов при постоянном sent === 0', async () => {
+  const { isTelegramBlockedError } = await import('./telegramErrors');
+
+  assert.equal(isTelegramBlockedError({ error_code: 403 }), true);
+  assert.equal(
+    isTelegramBlockedError(new Error('Forbidden: bot was blocked by the user')),
+    true,
+  );
+  assert.equal(isTelegramBlockedError(new Error('ETIMEDOUT')), false);
+
+  const config = makeTestConfig({ adminIds: [1001] });
+  const metaStore = new Map<string, string>();
+  const runOnce = () =>
+    runDigest({
+      config,
+      now: () => new Date('2026-12-04T03:00:00Z'),
+      getMeta: async (k) => metaStore.get(k) ?? null,
+      setMeta: async (k, v) => {
+        metaStore.set(k, v);
+      },
+      getExpiringStock: async () => [],
+      listSubscribers: async () => [5001],
+      listApprovedUserIds: async () => new Set([5001]),
+      unsubscribeUser: async () => {},
+      sleep: async () => {},
+      sendMessage: async () => {
+        throw new Error('502 Bad Gateway');
+      },
+      sendDocument: async () => {},
+    });
+
+  // 1-я и 2-я неудачи (sent === 0) допускают ретрай, но фиксируют счётчик попыток
+  const a1 = await runOnce();
+  assert.equal(a1.alreadySent, false);
+  assert.equal(a1.отправлено, 0);
+  assert.equal(a1.ошибок, 1);
+  assert.equal(metaStore.get('digest_fail_attempts'), '2026-12-04:1');
+  assert.equal(metaStore.has('digest_last_date'), false);
+
+  const a2 = await runOnce();
+  assert.equal(a2.alreadySent, false);
+  assert.equal(a2.отправлено, 0);
+  assert.equal(metaStore.get('digest_fail_attempts'), '2026-12-04:2');
+  assert.equal(metaStore.has('digest_last_date'), false);
+
+  // 3-я подряд неудача за день закрывает ретраи на сегодня через digest_last_date
+  const a3 = await runOnce();
+  assert.equal(a3.alreadySent, false);
+  assert.equal(a3.отправлено, 0);
+  assert.equal(metaStore.get('digest_fail_attempts'), '2026-12-04:3');
+  assert.equal(metaStore.get('digest_last_date'), '2026-12-04');
+
+  // 4-й запуск в тот же день останавливается защитой alreadySent
+  const a4 = await runOnce();
+  assert.equal(a4.alreadySent, true);
+});
+
+
 
 
 

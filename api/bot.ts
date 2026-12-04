@@ -119,7 +119,7 @@ import {
   getAlmatyTodayIso,
   SEARCH_PAGE_SIZE,
 } from '../lib/stockSearch';
-import { isTelegramBlockedError } from './cron/digest';
+import { isTelegramBlockedError } from '../lib/telegramErrors';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ для JSON webhook
 const MAX_STOCK_FILE_BYTES = 20 * 1024 * 1024; // 20 МБ для файлов остатков
