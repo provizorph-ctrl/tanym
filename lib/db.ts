@@ -1833,16 +1833,19 @@ export async function getOgfReportSummaryData(
 
   const batchSize = 1000;
   const rows: OgfSummaryReportRow[] = [];
+  const seenKeys = new Set<string>();
   let offset = 0;
 
   while (true) {
+    // В таблице ogf_ledger нет колонки id — используем составной первичный ключ (report_id, code).
     const { data, error } = await db
       .from('ogf_ledger')
       .select(
-        'code, name, unit, category, expense_qty, expense_sum, receipt_qty, closing_qty',
+        'report_id, code, name, unit, category, expense_qty, expense_sum, receipt_qty, closing_qty',
       )
       .eq('report_id', reportId)
-      .order('id', { ascending: true })
+      .order('report_id', { ascending: true })
+      .order('code', { ascending: true })
       .range(offset, offset + batchSize - 1);
 
     if (error) {
@@ -1851,8 +1854,15 @@ export async function getOgfReportSummaryData(
 
     const batch = (data ?? []) as Array<Record<string, unknown>>;
     for (const r of batch) {
+      const code = String(r.code ?? '');
+      // Уникальный идентификатор строки строится как пара report_id + code.
+      const rowKey = `${Number(r.report_id ?? reportId)}:${code}`;
+      if (seenKeys.has(rowKey)) {
+        continue;
+      }
+      seenKeys.add(rowKey);
       rows.push({
-        code: String(r.code ?? ''),
+        code,
         name: String(r.name ?? ''),
         unit: String(r.unit ?? ''),
         category: r.category ? String(r.category) : null,
@@ -1892,7 +1902,8 @@ export async function getOgfPreviousSingleDayHistory(
     .from('ogf_reports')
     .select('id, date_from, date_to')
     .gte('date_from', fromIso)
-    .lte('date_to', toIso);
+    .lte('date_to', toIso)
+    .order('id', { ascending: true });
 
   if (repErr) {
     throw formatDbError(
@@ -1920,16 +1931,19 @@ export async function getOgfPreviousSingleDayHistory(
 
   const uniqueCodes = Array.from(new Set(params.codes));
   const prevExpenseByCode: Record<string, OgfPreviousExpenseAggregate> = {};
+  const seenKeys = new Set<string>();
   const batchSize = 1000;
   let offset = 0;
 
   while (true) {
+    // В таблице ogf_ledger нет колонки id — сортируем и пагинируем по составному ключу (report_id, code).
     const { data: ledgerData, error: ledErr } = await db
       .from('ogf_ledger')
-      .select('code, expense_qty')
+      .select('report_id, code, expense_qty')
       .in('report_id', singleDayIds)
       .in('code', uniqueCodes)
-      .order('id', { ascending: true })
+      .order('report_id', { ascending: true })
+      .order('code', { ascending: true })
       .range(offset, offset + batchSize - 1);
 
     if (ledErr) {
@@ -1944,6 +1958,14 @@ export async function getOgfPreviousSingleDayHistory(
       const code = String(row.code ?? '');
       if (!code) {
         continue;
+      }
+      // Исключаем возможные дубли на границах страниц пагинации по паре report_id + code.
+      if (row.report_id !== undefined && row.report_id !== null) {
+        const rowKey = `${Number(row.report_id)}:${code}`;
+        if (seenKeys.has(rowKey)) {
+          continue;
+        }
+        seenKeys.add(rowKey);
       }
       const qty = Number(row.expense_qty) || 0;
       const prev = prevExpenseByCode[code] ?? { sum: 0, count: 0 };

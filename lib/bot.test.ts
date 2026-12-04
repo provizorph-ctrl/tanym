@@ -5028,6 +5028,246 @@ test('OGF daily summary: formatting, anomaly detection, subscription, auto-push 
   assert.equal(adminNotices.length, 0);
 });
 
+test('getOgfReportSummaryData и getOgfPreviousSingleDayHistory не обращаются к ogf_ledger.id и корректно пагинируют по (report_id, code)', async () => {
+  const {
+    getOgfReportSummaryData,
+    getOgfPreviousSingleDayHistory,
+  } = await import('./db');
+
+  interface LedgerRow {
+    report_id: number;
+    code: string;
+    name: string;
+    unit: string;
+    category: string | null;
+    expense_qty: number;
+    expense_sum: number;
+    receipt_qty: number;
+    closing_qty: number;
+  }
+
+  const reportRows = [
+    {
+      id: 1,
+      date_from: '2026-11-26',
+      date_to: '2026-11-26',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-11-26T10:00:00Z',
+      items_count: 1,
+    },
+    {
+      id: 2,
+      date_from: '2026-11-27',
+      date_to: '2026-11-27',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-11-27T10:00:00Z',
+      items_count: 1,
+    },
+    {
+      id: 3,
+      date_from: '2026-11-28',
+      date_to: '2026-11-28',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-11-28T10:00:00Z',
+      items_count: 1,
+    },
+    {
+      id: 4,
+      date_from: '2026-11-29',
+      date_to: '2026-11-29',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-11-29T10:00:00Z',
+      items_count: 1,
+    },
+    {
+      id: 5,
+      date_from: '2026-11-30',
+      date_to: '2026-11-30',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-11-30T10:00:00Z',
+      items_count: 1,
+    },
+    {
+      id: 6,
+      date_from: '2026-12-03',
+      date_to: '2026-12-03',
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: '2026-12-03T10:00:00Z',
+      items_count: 1005,
+    },
+  ];
+
+  const ledgerRows: LedgerRow[] = [];
+  for (let rId = 1; rId <= 5; rId += 1) {
+    ledgerRows.push({
+      report_id: rId,
+      code: '00001',
+      name: 'Позиция 1',
+      unit: 'фл',
+      category: 'Антибиотики',
+      expense_qty: rId * 10,
+      expense_sum: rId * 100,
+      receipt_qty: 0,
+      closing_qty: 100,
+    });
+  }
+  for (let i = 1; i <= 1005; i += 1) {
+    ledgerRows.push({
+      report_id: 6,
+      code: String(i).padStart(5, '0'),
+      name: `Позиция ${i}`,
+      unit: 'фл',
+      category: 'Антибиотики',
+      expense_qty: i === 1 ? 200 : 1,
+      expense_sum: 100,
+      receipt_qty: 0,
+      closing_qty: 50,
+    });
+  }
+
+  const ledgerOrderCols: string[] = [];
+
+  // Минимальный mock SupabaseClient, имитирующий проверку схемы ogf_ledger без колонки id
+  const fakeDb = {
+    from(table: string) {
+      const filters: Array<(row: Record<string, unknown>) => boolean> = [];
+      const orders: Array<{ col: string; asc: boolean }> = [];
+      let selectCols = '*';
+      let rangeBounds: [number, number] | null = null;
+      let limitCount: number | null = null;
+
+      const execute = async (): Promise<{
+        data: Record<string, unknown>[] | null;
+        error: { message: string; code?: string } | null;
+      }> => {
+        if (table === 'ogf_ledger') {
+          if (/\bid\b/.test(selectCols) || orders.some((o) => o.col === 'id')) {
+            return {
+              data: null,
+              error: {
+                message: 'column ogf_ledger.id does not exist',
+                code: '42703',
+              },
+            };
+          }
+          for (const o of orders) {
+            ledgerOrderCols.push(o.col);
+          }
+        }
+
+        const source: Record<string, unknown>[] =
+          table === 'ogf_reports'
+            ? reportRows.map((r) => ({ ...r }))
+            : table === 'ogf_ledger'
+              ? ledgerRows.map((r) => ({ ...r }))
+              : [];
+
+        let filtered = source.filter((row) => filters.every((fn) => fn(row)));
+        if (orders.length > 0) {
+          filtered = [...filtered].sort((a, b) => {
+            for (const o of orders) {
+              const av = a[o.col];
+              const bv = b[o.col];
+              let cmp = 0;
+              if (typeof av === 'number' && typeof bv === 'number') {
+                cmp = av - bv;
+              } else {
+                cmp = String(av ?? '').localeCompare(String(bv ?? ''));
+              }
+              if (cmp !== 0) {
+                return o.asc ? cmp : -cmp;
+              }
+            }
+            return 0;
+          });
+        }
+        if (rangeBounds) {
+          filtered = filtered.slice(rangeBounds[0], rangeBounds[1] + 1);
+        } else if (limitCount !== null) {
+          filtered = filtered.slice(0, limitCount);
+        }
+        return { data: filtered, error: null };
+      };
+
+      const builder = {
+        select(cols: string) {
+          selectCols = cols;
+          return builder;
+        },
+        eq(col: string, val: unknown) {
+          filters.push((row) => row[col] === val);
+          return builder;
+        },
+        in(col: string, vals: unknown[]) {
+          const set = new Set(vals);
+          filters.push((row) => set.has(row[col]));
+          return builder;
+        },
+        gte(col: string, val: string) {
+          filters.push((row) => String(row[col] ?? '') >= val);
+          return builder;
+        },
+        lte(col: string, val: string) {
+          filters.push((row) => String(row[col] ?? '') <= val);
+          return builder;
+        },
+        order(col: string, opts?: { ascending?: boolean }) {
+          orders.push({ col, asc: opts?.ascending ?? true });
+          return builder;
+        },
+        range(from: number, to: number) {
+          rangeBounds = [from, to];
+          return execute();
+        },
+        limit(count: number) {
+          limitCount = count;
+          return builder;
+        },
+        async maybeSingle() {
+          const res = await execute();
+          return {
+            data: res.data && res.data.length > 0 ? res.data[0] : null,
+            error: res.error,
+          };
+        },
+        then<TResult1 = Awaited<ReturnType<typeof execute>>>(
+          onfulfilled?:
+            | ((value: Awaited<ReturnType<typeof execute>>) => TResult1 | PromiseLike<TResult1>)
+            | null,
+        ) {
+          return execute().then(onfulfilled);
+        },
+      };
+      return builder;
+    },
+  } as unknown as import('@supabase/supabase-js').SupabaseClient;
+
+  const summaryData = await getOgfReportSummaryData(6, fakeDb);
+  assert.ok(summaryData);
+  assert.equal(summaryData.report.id, 6);
+  assert.equal(summaryData.maxDateTo, '2026-12-03');
+  assert.equal(summaryData.rows.length, 1005);
+  assert.equal(summaryData.rows[0].code, '00001');
+  assert.equal(summaryData.rows[1004].code, '01005');
+
+  const history = await getOgfPreviousSingleDayHistory(
+    {
+      beforeDateIso: '2026-12-03',
+      days: 7,
+      codes: ['00001'],
+    },
+    fakeDb,
+  );
+  assert.equal(history.singleDayReportsCount, 5);
+  assert.deepEqual(history.prevExpenseByCode['00001'], {
+    sum: 150,
+    count: 5,
+  });
+  assert.equal(ledgerOrderCols.includes('id'), false);
+  assert.ok(ledgerOrderCols.includes('report_id'));
+  assert.ok(ledgerOrderCols.includes('code'));
+});
+
 
 
 
