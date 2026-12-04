@@ -40,6 +40,22 @@ export const USER_COMMANDS: readonly BotCommand[] = [
 ];
 
 /**
+ * Дополнительные команды для пользователей с доступом к модулю ОГФ.
+ */
+export const OGF_USER_EXTRA_COMMANDS: readonly BotCommand[] = [
+  { command: 'ogf_subscribe', description: 'Подписка на сводку ОГФ' },
+  { command: 'ogf_unsubscribe', description: 'Отписка от сводки ОГФ' },
+];
+
+/**
+ * Полный список команд для одобренных пользователей с доступом к ОГФ.
+ */
+export const OGF_USER_COMMANDS: readonly BotCommand[] = [
+  ...USER_COMMANDS,
+  ...OGF_USER_EXTRA_COMMANDS,
+];
+
+/**
  * Дополнительные команды для администраторов из ADMIN_IDS.
  */
 export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
@@ -52,6 +68,7 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'ogf_grant', description: 'Выдать доступ к ОГФ по ID' },
   { command: 'ogf_revoke', description: 'Отозвать доступ к ОГФ по ID' },
   { command: 'ogf_days', description: 'Порог «Скоро закончится» ОГФ (1–90 дн.)' },
+  { command: 'ogf_summary', description: 'Сводка ОГФ за дату или последняя' },
   { command: 'ogf_reports', description: 'Список загруженных отчётов ОГФ' },
   { command: 'ogf_delete', description: 'Удалить отчёт ОГФ по номеру' },
   { command: 'undo', description: 'Откатить остатки к резервной копии' },
@@ -63,6 +80,7 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
  */
 export const ADMIN_COMMANDS: readonly BotCommand[] = [
   ...USER_COMMANDS,
+  ...OGF_USER_EXTRA_COMMANDS,
   ...ADMIN_EXTRA_COMMANDS,
 ];
 
@@ -171,15 +189,22 @@ export function createMainKeyboard(includeOgf = false): Keyboard {
 }
 
 /**
- * Создаёт инлайн-меню раздела «🏥 ОГФ».
+ * Создаёт инлайн-меню раздела «🏥 ОГФ» с кнопкой переключения подписки на сводку ОГФ.
  */
-export function createOgfMenuInlineKeyboard(): InlineKeyboard {
+export function createOgfMenuInlineKeyboard(
+  isOgfSubscribed = false,
+): InlineKeyboard {
+  const subLabel = isOgfSubscribed
+    ? '🔔 Сводка ОГФ: вкл'
+    : '🔔 Сводка ОГФ: выкл';
   return new InlineKeyboard()
     .text('🔍 Остаток ОГФ', 'ogf:menu:search')
     .text('📉 Скоро закончится', 'ogf:menu:low')
     .row()
     .text('📈 Топ расходов', 'ogf:menu:top')
-    .text('📊 Статистика', 'ogf:menu:stats');
+    .text('📊 Статистика', 'ogf:menu:stats')
+    .row()
+    .text(subLabel, 'ogf:menu:sub');
 }
 
 /**
@@ -224,6 +249,7 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
   if (hasOgfAccess) {
     lines.push(
       '• Склад ОГФ — кнопка «🏥 ОГФ» (остатки, топ расходов, скоро закончится, статистика и Excel).',
+      '• Сводка ОГФ — кнопка в меню ОГФ или команды /ogf_subscribe и /ogf_unsubscribe.',
     );
   }
 
@@ -238,6 +264,7 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
       '• /ogf_grant ID — выдать доступ к модулю ОГФ',
       '• /ogf_revoke ID — отозвать доступ к модулю ОГФ',
       '• /ogf_days N — задать порог «Скоро закончится» ОГФ (от 1 до 90 дней)',
+      '• /ogf_summary [ДД.ММ.ГГГГ] — сводка ОГФ за дату или по последнему отчёту',
       '• /ogf_reports — список загруженных отчётов ОГФ',
       '• /ogf_delete N — удалить отчёт ОГФ по номеру (с подтверждением)',
       '• /setdays N — задать порог сроков годности (от 7 до 365 дней)',
@@ -245,7 +272,7 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
       '• /undo — откатить остатки к резервной копии (повторно — вернуть обратно)',
       '• /refresh — принудительно обновить описание, команды и логотип бота',
       '• Загрузка остатков — файл .csv или .json (до 20 МБ; подпись force для принудительной замены)',
-      '• Загрузка ведомости ОГФ — файл .xlsx из 1С (до 20 МБ; подпись force при пересечении периодов)',
+      '• Загрузка ведомости ОГФ — файл .xlsx из 1С (до 20 МБ; подпись force при пересечении периодов, push для повторной рассылки сводки)',
     );
   }
 

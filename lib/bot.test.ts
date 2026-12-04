@@ -30,9 +30,11 @@ import {
   BOT_PROFILE,
   buildHelpText,
   createMainKeyboard,
+  createOgfMenuInlineKeyboard,
   KEYBOARD_BUTTONS,
   LEGACY_KEYBOARD_BUTTONS,
   matchKeyboardButtonAction,
+  OGF_USER_COMMANDS,
   USER_COMMANDS,
 } from './botProfile';
 import {
@@ -160,6 +162,39 @@ class InMemoryAccessStore implements AccessStore {
     }
     existing.ogf_access = params.ogfAccess;
     return existing;
+  }
+
+  async setUserOgfSubscribed(params: {
+    telegramId: number;
+    ogfSubscribed: boolean;
+    upsertApproved?: boolean;
+  }): Promise<BotUser | null> {
+    const existing = this.users.get(params.telegramId);
+    if (existing) {
+      existing.ogf_subscribed = params.ogfSubscribed;
+      return existing;
+    }
+    if (!params.upsertApproved) {
+      return null;
+    }
+    const created: BotUser = {
+      telegram_id: params.telegramId,
+      first_name: null,
+      username: null,
+      status: 'approved',
+      ogf_access: true,
+      ogf_subscribed: params.ogfSubscribed,
+      created_at: '2026-12-01T00:00:00.000Z',
+      decided_at: null,
+      decided_by: null,
+      last_admin_notified_at: null,
+    };
+    this.users.set(params.telegramId, created);
+    return created;
+  }
+
+  async listOgfSubscribers(): Promise<BotUser[]> {
+    return Array.from(this.users.values()).filter((u) => Boolean(u.ogf_subscribed));
   }
 
   async listUsersByStatus(
@@ -672,6 +707,18 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
     ['start', 'expiring', 'help', 'subscribe', 'unsubscribe'],
   );
   assert.deepEqual(
+    OGF_USER_COMMANDS.map((c) => c.command),
+    [
+      'start',
+      'expiring',
+      'help',
+      'subscribe',
+      'unsubscribe',
+      'ogf_subscribe',
+      'ogf_unsubscribe',
+    ],
+  );
+  assert.deepEqual(
     ADMIN_COMMANDS.map((c) => c.command),
     [
       'start',
@@ -679,6 +726,8 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'help',
       'subscribe',
       'unsubscribe',
+      'ogf_subscribe',
+      'ogf_unsubscribe',
       'pending',
       'users',
       'block',
@@ -688,12 +737,18 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'ogf_grant',
       'ogf_revoke',
       'ogf_days',
+      'ogf_summary',
       'ogf_reports',
       'ogf_delete',
       'undo',
       'refresh',
     ],
   );
+
+  const ogfOffBtns = createOgfMenuInlineKeyboard(false).inline_keyboard.flat().map((b) => b.text);
+  const ogfOnBtns = createOgfMenuInlineKeyboard(true).inline_keyboard.flat().map((b) => b.text);
+  assert.ok(ogfOffBtns.includes('🔔 Сводка ОГФ: выкл'));
+  assert.ok(ogfOnBtns.includes('🔔 Сводка ОГФ: вкл'));
 
   const kb = createMainKeyboard();
   assert.equal(kb.resize_keyboard, true);
@@ -4337,6 +4392,640 @@ test('OGF period word/summary formats, priority rules, /ogf_reports & /ogf_delet
   );
   assert.equal(storedReports.length, 1);
   assert.equal(ledgerRowsByReport.has(7), false);
+});
+
+test('OGF daily summary: formatting, anomaly detection, subscription, auto-push with guards, /ogf_summary & cron stale reminder', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const {
+    buildOgfSummaryMessages,
+    computeOgfAnomalyBadge,
+    evaluateOgfStaleReminder,
+    parseOgfSummaryDateArg,
+  } = await import('./ogfSummary');
+
+  // 1. Парсер аргумента /ogf_summary и проверка устаревания отчёта ОГФ
+  assert.deepEqual(parseOgfSummaryDateArg('/ogf_summary'), { ok: true, dateIso: null });
+  assert.deepEqual(parseOgfSummaryDateArg('/ogf_summary 03.12.2026'), {
+    ok: true,
+    dateIso: '2026-12-03',
+  });
+  assert.deepEqual(parseOgfSummaryDateArg('/ogf_summary 31.02.2026'), { ok: false });
+  assert.deepEqual(parseOgfSummaryDateArg('/ogf_summary abc'), { ok: false });
+
+  assert.equal(evaluateOgfStaleReminder('2026-12-03', '2026-12-05'), null); // позавчера ещё не просрочено
+  assert.equal(evaluateOgfStaleReminder('2026-12-04', '2026-12-05'), null);
+  const staleRes = evaluateOgfStaleReminder('2026-12-02', '2026-12-05');
+  assert.deepEqual(staleRes, {
+    staleDays: 3,
+    lastDateRu: '02.12.2026',
+    message: 'Отчёт ОГФ не загружался 3 дн. Последний: 02.12.2026',
+  });
+
+  // 2. Детектор аномалий: требует >= 5 однодневных отчётов, > 2x среднего и ненулевой прошлый расход
+  assert.equal(
+    computeOgfAnomalyBadge({
+      isSingleDayReport: true,
+      code: 'A1',
+      expenseQty: 100,
+      prevHistory: {
+        singleDayReportsCount: 4,
+        prevExpenseByCode: { A1: { sum: 40, count: 4 } },
+      },
+    }),
+    null,
+  );
+  assert.equal(
+    computeOgfAnomalyBadge({
+      isSingleDayReport: true,
+      code: 'A2',
+      expenseQty: 100,
+      prevHistory: {
+        singleDayReportsCount: 5,
+        prevExpenseByCode: { A2: { sum: 0, count: 5 } },
+      },
+    }),
+    null,
+  );
+  assert.equal(
+    computeOgfAnomalyBadge({
+      isSingleDayReport: true,
+      code: 'A1',
+      expenseQty: 105,
+      prevHistory: {
+        singleDayReportsCount: 6,
+        prevExpenseByCode: { A1: { sum: 210, count: 6 } }, // среднее 35 -> ровно 3x
+      },
+    }),
+    '↑ в 3 раза выше обычного',
+  );
+
+  // 3. Формирование текста сводки (админ vs обычный, NBSP, 3 знака, "меньше 1 дн.", приход и обрезка <= 4000)
+  const sampleRows = [
+    {
+      code: 'A1',
+      name: 'Цефтриаксон пор д/ин 1г №1 длинное наименование сверх пятидесяти символов для проверки',
+      unit: 'фл',
+      category: 'Антибиотики',
+      expense_qty: 105.5,
+      expense_sum: 211_000,
+      receipt_qty: 200,
+      closing_qty: 1200.25,
+    },
+    {
+      code: 'A2',
+      name: 'Натрия хлорид 0,9% 200 мл',
+      unit: 'фл',
+      category: 'Растворы',
+      expense_qty: 40,
+      expense_sum: 40_000,
+      receipt_qty: 0,
+      closing_qty: 15,
+    },
+    {
+      code: 'A3',
+      name: 'Мелкий остаток с нулевым расходом',
+      unit: 'амп',
+      category: 'Прочее',
+      expense_qty: 0,
+      expense_sum: 0,
+      receipt_qty: 12,
+      closing_qty: 10,
+    },
+  ];
+  const sampleConsumption30 = [
+    {
+      code: 'A2',
+      name: 'Натрия хлорид 0,9% 200 мл',
+      unit: 'фл',
+      category: 'Растворы',
+      mnn: null,
+      expense_qty: 600,
+      expense_sum: 600_000,
+      closing_qty: 15,
+      closing_sum: 15_000,
+      covered_days: 15,
+      avg_daily: 40,
+      supply_days: 0.375, // < 1 дня
+      report_days: 15,
+      period_from: '2026-11-19',
+      period_to: '2026-12-03',
+    },
+    {
+      code: 'TINY',
+      name: 'Расход меньше единицы не попадает',
+      unit: 'табл',
+      category: null,
+      mnn: null,
+      expense_qty: 0.5,
+      expense_sum: 50,
+      closing_qty: 0.1,
+      closing_sum: 10,
+      covered_days: 15,
+      avg_daily: 0.03,
+      supply_days: 0.5,
+      report_days: 15,
+      period_from: '2026-11-19',
+      period_to: '2026-12-03',
+    },
+  ];
+
+  const userSummary = buildOgfSummaryMessages({
+    dateFrom: '2026-12-03',
+    dateTo: '2026-12-03',
+    rows: sampleRows,
+    consumption30: sampleConsumption30,
+    lowDays: 7,
+    prevHistory: {
+      singleDayReportsCount: 5,
+      prevExpenseByCode: { A1: { sum: 175, count: 5 } }, // среднее 35 -> в 3 раза
+    },
+    isAdmin: false,
+  });
+  const adminSummary = buildOgfSummaryMessages({
+    dateFrom: '2026-12-03',
+    dateTo: '2026-12-03',
+    rows: sampleRows,
+    consumption30: sampleConsumption30,
+    lowDays: 7,
+    prevHistory: {
+      singleDayReportsCount: 5,
+      prevExpenseByCode: { A1: { sum: 175, count: 5 } },
+    },
+    isAdmin: true,
+  });
+
+  assert.equal(userSummary.length, 1);
+  assert.match(userSummary[0], /^🏥 <b>ОГФ · расход за 03\.12\.2026<\/b>/);
+  assert.match(userSummary[0], /<b>105\.5 фл<\/b> · ↑ в 3 раза выше обычного/);
+  assert.match(userSummary[0], /Позиций с расходом: <b>2<\/b>/);
+  assert.match(userSummary[0], /меньше 1 дн\./);
+  assert.match(userSummary[0], /📥 <b>Пришло за день: 2 позиций<\/b>/);
+  assert.equal(userSummary[0].includes('Сумма расхода'), false);
+  assert.equal(userSummary[0].includes('251'), false);
+  assert.equal(userSummary[0].includes('TINY'), false);
+  assert.match(adminSummary[0], /Сумма расхода: <b>251\u00A0000<\/b>/);
+
+  // Проверка разрезания > 4000 символов строго по границам позиций
+  const hugeRows = Array.from({ length: 10 }, (_, idx) => ({
+    code: `H${idx}`,
+    name: `Длинный препарат ОГФ номер ${idx + 1}`,
+    unit: 'фл',
+    category: 'Тест',
+    expense_qty: 100 - idx,
+    expense_sum: 1000,
+    receipt_qty: idx < 5 ? 50 : 0,
+    closing_qty: 2,
+  }));
+  const hugeConsumption = Array.from({ length: 10 }, (_, idx) => ({
+    code: `LC${idx}`,
+    name: `Препарат с критически длинным названием ${idx + 1} для проверки разбиения`,
+    unit: 'амп',
+    category: 'Тест',
+    mnn: null,
+    expense_qty: 50,
+    expense_sum: 500,
+    closing_qty: 5,
+    closing_sum: 50,
+    covered_days: 10,
+    avg_daily: 5,
+    supply_days: 1,
+    report_days: 10,
+    period_from: '2026-11-24',
+    period_to: '2026-12-03',
+  }));
+  const chunked = buildOgfSummaryMessages({
+    dateFrom: '2026-12-01',
+    dateTo: '2026-12-03',
+    rows: hugeRows,
+    consumption30: hugeConsumption,
+    lowDays: 7,
+    isAdmin: true,
+    nameMaxLen: 50,
+  });
+  assert.ok(chunked.every((m) => m.length <= 4000));
+  assert.match(chunked[0], /за период 01\.12–03\.12/);
+
+  // 4. End-to-end: подписки, меню, автоотправка после загрузки 1-дневного отчёта, защита дублей (push), отзыв прав, 403, /ogf_summary
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.setUserOgfAccess({ telegramId: 5001, ogfAccess: true });
+  await store.upsertUserStatus({
+    telegramId: 5002,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  }); // без ogf_access
+  await store.upsertUserStatus({
+    telegramId: 5003,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.setUserOgfAccess({ telegramId: 5003, ogfAccess: true });
+  await store.setUserOgfSubscribed({ telegramId: 5003, ogfSubscribed: true });
+
+  const metaMap = new Map<string, string>();
+  const singleWb = new ExcelJS.Workbook();
+  const ws = singleWb.addWorksheet('Лист1');
+  ws.getCell('A2').value = 'Материальная ведомость за 3 декабря 2026 г. по счетам: 1311';
+  ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  const h = ws.getRow(6);
+  h.getCell(2).value = 'Номенклатура';
+  h.getCell(6).value = 'Код';
+  h.getCell(7).value = 'Ед.изм.';
+  h.getCell(11).value = 'Начальный остаток';
+  h.getCell(13).value = 'Итого приход';
+  h.getCell(15).value = 'Итого расход';
+  h.getCell(18).value = 'Конечный остаток';
+  const sh = ws.getRow(7);
+  sh.getCell(11).value = 'Количество';
+  sh.getCell(12).value = 'Сумма';
+  sh.getCell(13).value = 'Количество';
+  sh.getCell(14).value = 'Сумма';
+  sh.getCell(15).value = 'Количество';
+  sh.getCell(16).value = 'Сумма';
+  sh.getCell(18).value = 'Количество';
+  sh.getCell(19).value = 'Сумма';
+  const d = ws.getRow(8);
+  d.getCell(2).value = 'Цефтриаксон 1 г';
+  d.getCell(6).value = '0000101';
+  d.getCell(7).value = 'фл';
+  d.getCell(11).value = 200;
+  d.getCell(12).value = 200000;
+  d.getCell(13).value = 10;
+  d.getCell(14).value = 10000;
+  d.getCell(15).value = 100;
+  d.getCell(16).value = 100000;
+  d.getCell(18).value = 110;
+  d.getCell(19).value = 110000;
+  const singleDayXlsx = Buffer.from(await singleWb.xlsx.writeBuffer());
+
+  let nextReportId = 10;
+  let maxDateTo = '2026-12-03';
+  const reportsDb = new Map<
+    number,
+    {
+      id: number;
+      date_from: string;
+      date_to: string;
+      rows: import('./ogfSummary').OgfSummaryReportRow[];
+    }
+  >([
+    [
+      9,
+      {
+        id: 9,
+        date_from: '2026-12-02',
+        date_to: '2026-12-02',
+        rows: [
+          {
+            code: '0000101',
+            name: 'Цефтриаксон 1 г',
+            unit: 'фл',
+            category: 'Антибиотики',
+            expense_qty: 20,
+            expense_sum: 20000,
+            receipt_qty: 0,
+            closing_qty: 200,
+          },
+        ],
+      },
+    ],
+  ]);
+  const sleepCalls: number[] = [];
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      downloadDocument: async () => singleDayXlsx,
+      ogf: {
+        async saveReport(params) {
+          const id = nextReportId++;
+          reportsDb.set(id, {
+            id,
+            date_from: params.dateFrom,
+            date_to: params.dateTo,
+            rows: params.rows.map((r) => ({
+              code: r.code,
+              name: r.name,
+              unit: r.unit,
+              category: r.category,
+              expense_qty: r.expense_qty,
+              expense_sum: r.expense_sum,
+              receipt_qty: r.receipt_qty,
+              closing_qty: r.closing_qty,
+            })),
+          });
+          return {
+            report_id: id,
+            replaced: false,
+            items_count: params.rows.length,
+            overlapped_periods: '',
+          };
+        },
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardEntry() {
+          return null;
+        },
+        async setSearchMode() {},
+        async saveOgfUserState() {},
+        async getLowDays() {
+          return 7;
+        },
+        async setLowDays() {},
+        async getConsumption() {
+          return [
+            {
+              code: '0000101',
+              name: 'Цефтриаксон 1 г',
+              unit: 'фл',
+              category: 'Антибиотики',
+              mnn: null,
+              expense_qty: 100,
+              expense_sum: 100000,
+              closing_qty: 110,
+              closing_sum: 110000,
+              covered_days: 2,
+              avg_daily: 50,
+              supply_days: 2.2,
+              report_days: 2,
+              period_from: '2026-12-02',
+              period_to: '2026-12-03',
+            },
+          ];
+        },
+        async listCategories() {
+          return [];
+        },
+        async getDaily() {
+          return [];
+        },
+        async searchAllItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getStatsItemMeta() {
+          return null;
+        },
+        async saveOgfStatsUserState() {},
+        async getMeta(k) {
+          return metaMap.get(k) ?? null;
+        },
+        async setMeta(k, v) {
+          metaMap.set(k, v);
+        },
+        async setUserOgfSubscribed(params) {
+          return store.setUserOgfSubscribed(params);
+        },
+        async listOgfSubscribers() {
+          return store.listOgfSubscribers();
+        },
+        async getReportSummaryData(reportId) {
+          const rec = reportsDb.get(reportId);
+          if (!rec) return null;
+          return {
+            report: {
+              id: rec.id,
+              date_from: rec.date_from,
+              date_to: rec.date_to,
+              warehouse: 'Отделение ОГФ',
+              uploaded_at: '2026-12-03T05:00:00Z',
+              items_count: rec.rows.length,
+            },
+            rows: rec.rows,
+            maxDateTo,
+          };
+        },
+        async getLatestReport() {
+          return {
+            id: 10,
+            date_from: '2026-12-03',
+            date_to: '2026-12-03',
+            warehouse: 'Отделение ОГФ',
+            uploaded_at: '2026-12-03T05:00:00Z',
+            items_count: 1,
+          };
+        },
+        async getSingleDayReportByDate(isoDate) {
+          for (const rec of reportsDb.values()) {
+            if (rec.date_from === isoDate && rec.date_to === isoDate) {
+              return {
+                id: rec.id,
+                date_from: rec.date_from,
+                date_to: rec.date_to,
+                warehouse: 'Отделение ОГФ',
+                uploaded_at: '2026-12-02T05:00:00Z',
+                items_count: rec.rows.length,
+              };
+            }
+          }
+          return null;
+        },
+        async getPreviousSingleDayHistory() {
+          return {
+            singleDayReportsCount: 5,
+            prevExpenseByCode: { '0000101': { sum: 100, count: 5 } }, // среднее 20 -> 100 в 5 раз
+          };
+        },
+        async sleep(ms) {
+          sleepCalls.push(ms);
+        },
+      },
+    },
+  );
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const blockedChatIds = new Set<number>([5003]);
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    if (
+      method === 'sendMessage' &&
+      blockedChatIds.has(Number((payload as { chat_id?: unknown }).chat_id))
+    ) {
+      const err = new Error('Forbidden: bot was blocked by the user');
+      (err as unknown as { error_code: number }).error_code = 403;
+      throw err;
+    }
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // Проверка RBAC на /ogf_subscribe
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(970, 5002, '/ogf_subscribe'));
+  assert.match(String(calls.at(-1)?.payload.text), /нет доступа к разделу ОГФ/);
+
+  // Меню ОГФ -> нажатие «🔔 Сводка ОГФ: выкл» включает подписку и обновляет текст кнопки
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(971, 5001, KEYBOARD_BUTTONS.ogf));
+  const menuButtons = (
+    calls.at(-1)?.payload.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+    }
+  ).inline_keyboard.flat();
+  assert.ok(menuButtons.some((b) => b.text === '🔔 Сводка ОГФ: выкл' && b.callback_data === 'ogf:menu:sub'));
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(972, 5001, 'ogf:menu:sub'));
+  assert.equal((await store.getBotUser(5001))?.ogf_subscribed, true);
+  const updatedMarkupBtns = (
+    calls.find((c) => c.method === 'editMessageReplyMarkup')?.payload.reply_markup as {
+      inline_keyboard: Array<Array<{ text: string }>>;
+    }
+  ).inline_keyboard.flat();
+  assert.ok(updatedMarkupBtns.some((b) => b.text === '🔔 Сводка ОГФ: вкл'));
+
+  // Админ подписывается через /ogf_subscribe
+  await bot.handleUpdate(makeMessageUpdate(973, 1001, '/ogf_subscribe'));
+  assert.equal((await store.getBotUser(1001))?.ogf_subscribed, true);
+
+  // Также проверяем, что пользователь с отозванным ogf_access (5004), даже с ogf_subscribed = true, не получит рассылку
+  await store.upsertUserStatus({
+    telegramId: 5004,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.setUserOgfSubscribed({ telegramId: 5004, ogfSubscribed: true });
+
+  function makeSingleDayUploadUpdate(updateId: number, caption?: string) {
+    return {
+      update_id: updateId,
+      message: {
+        message_id: updateId,
+        date: Math.floor(Date.now() / 1000),
+        chat: { id: 1001, type: 'private' as const, first_name: 'Admin' },
+        from: { id: 1001, is_bot: false, first_name: 'Admin' },
+        caption,
+        document: {
+          file_id: `ogf_${updateId}`,
+          file_unique_id: `uogf_${updateId}`,
+          file_name: 'ogf_day.xlsx',
+          mime_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          file_size: singleDayXlsx.length,
+        },
+      },
+    };
+  }
+
+  // Загрузка однодневного отчёта 03.12.2026 -> пуш 1001 (с суммой), 5001 (без суммы), 5003 (403 -> сброс), пропуск 5004
+  calls.length = 0;
+  await bot.handleUpdate(makeSingleDayUploadUpdate(974));
+  const summarySends = calls.filter(
+    (c) =>
+      c.method === 'sendMessage' &&
+      String(c.payload.text).includes('ОГФ · расход за 03.12.2026'),
+  );
+  assert.equal(summarySends.length, 3); // 1001, 5001 и попытка 5003
+  const sendToAdmin = summarySends.find((c) => c.payload.chat_id === 1001)!;
+  const sendToUser = summarySends.find((c) => c.payload.chat_id === 5001)!;
+  assert.match(String(sendToAdmin.payload.text), /Сумма расхода: <b>100\u00A0000<\/b>/);
+  assert.match(String(sendToAdmin.payload.text), /↑ в 5 раза выше обычного/);
+  assert.equal(String(sendToUser.payload.text).includes('Сумма расхода'), false);
+  assert.equal(summarySends.some((c) => c.payload.chat_id === 5004), false);
+  assert.equal((await store.getBotUser(5003))?.ogf_subscribed, false);
+  assert.equal(metaMap.get('ogf_last_pushed_date'), '2026-12-03');
+  assert.ok(sleepCalls.length >= 1);
+
+  // Повторная загрузка той же даты без push -> повторно НЕ отправляет сводку
+  calls.length = 0;
+  await bot.handleUpdate(makeSingleDayUploadUpdate(975));
+  assert.equal(
+    calls.filter((c) => String(c.payload.text ?? '').includes('ОГФ · расход за')).length,
+    0,
+  );
+
+  // С подписью push -> отправляет повторно
+  calls.length = 0;
+  await bot.handleUpdate(makeSingleDayUploadUpdate(976, 'push'));
+  assert.equal(
+    calls.filter((c) => String(c.payload.text ?? '').includes('ОГФ · расход за 03.12.2026'))
+      .length,
+    2, // 1001 и 5001 (5003 уже отписан)
+  );
+
+  // Команда /ogf_summary 02.12.2026: только админу, только себе, не меняет ogf_last_pushed_date
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(977, 5001, '/ogf_summary 02.12.2026'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(978, 1001, '/ogf_summary 02.12.2026'));
+  const manualCalls = calls.filter((c) => c.method === 'sendMessage');
+  assert.equal(manualCalls.length, 1);
+  assert.equal(manualCalls[0].payload.chat_id, 1001);
+  assert.match(String(manualCalls[0].payload.text), /ОГФ · расход за 02\.12\.2026/);
+  assert.equal(metaMap.get('ogf_last_pushed_date'), '2026-12-03');
+
+  // /ogf_unsubscribe отключает подписку
+  await bot.handleUpdate(makeMessageUpdate(979, 5001, '/ogf_unsubscribe'));
+  assert.equal((await store.getBotUser(5001))?.ogf_subscribed, false);
+
+  // 5. Cron: напоминание администраторам о неактуальности ОГФ не чаще раза в день (meta.ogf_last_reminder_date)
+  const cronMeta = new Map<string, string>();
+  const adminNotices: string[] = [];
+  const cronRes1 = await runDigest({
+    config,
+    now: () => new Date('2026-12-05T03:00:00Z'), // 08:00 Asia/Almaty
+    getMeta: async (k) => cronMeta.get(k) ?? null,
+    setMeta: async (k, v) => {
+      cronMeta.set(k, v);
+    },
+    getExpiringStock: async () => [],
+    getLatestOgfReportDate: async () => '2026-12-02', // 3 дня назад (< позавчера 03.12)
+    listSubscribers: async () => [],
+    listApprovedUserIds: async () => new Set(),
+    sendMessage: async (_chatId, text) => {
+      adminNotices.push(text);
+    },
+    sendDocument: async () => {},
+    sleep: async () => {},
+  });
+  assert.equal(cronRes1.ogfStaleDays, 3);
+  assert.equal(cronRes1.ogfNotifiedAdmins, 1);
+  assert.equal(cronMeta.get('ogf_last_reminder_date'), '2026-12-05');
+  assert.ok(adminNotices.includes('Отчёт ОГФ не загружался 3 дн. Последний: 02.12.2026'));
+
+  // Повторный запуск в тот же день (если сбросить digest_last_date) не шлёт второй раз напоминание ОГФ
+  cronMeta.delete('digest_last_date');
+  adminNotices.length = 0;
+  const cronRes2 = await runDigest({
+    config,
+    now: () => new Date('2026-12-05T04:00:00Z'),
+    getMeta: async (k) => cronMeta.get(k) ?? null,
+    setMeta: async (k, v) => {
+      cronMeta.set(k, v);
+    },
+    getExpiringStock: async () => [],
+    getLatestOgfReportDate: async () => '2026-12-02',
+    listSubscribers: async () => [],
+    listApprovedUserIds: async () => new Set(),
+    sendMessage: async (_chatId, text) => {
+      adminNotices.push(text);
+    },
+    sendDocument: async () => {},
+    sleep: async () => {},
+  });
+  assert.equal(cronRes2.ogfNotifiedAdmins, 0);
+  assert.equal(adminNotices.length, 0);
 });
 
 

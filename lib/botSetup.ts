@@ -5,11 +5,12 @@ import { getBotLogoSvg, renderBotLogoJpeg, renderBotLogoPng } from './botLogo';
 import {
   ADMIN_COMMANDS,
   BOT_PROFILE,
+  OGF_USER_COMMANDS,
   USER_COMMANDS,
   type BotProfileConfig,
 } from './botProfile';
 import { getConfig, type AppConfig } from './config';
-import { getMetaValue, setMetaValue } from './db';
+import { getMetaValue, listOgfAccessUserIds, setMetaValue } from './db';
 
 export const PROFILE_HASH_META_KEY = 'profile_hash';
 
@@ -53,6 +54,11 @@ export interface BotSetupApi {
         | { type: 'chat'; chat_id: number };
     },
   ): Promise<true>;
+  deleteMyCommands?(other?: {
+    scope?:
+      | { type: 'default' }
+      | { type: 'chat'; chat_id: number };
+  }): Promise<true>;
   setChatMenuButton(other?: {
     menu_button?: MenuButton;
   }): Promise<true>;
@@ -71,10 +77,12 @@ export interface BotSetupDeps {
   config?: AppConfig;
   profile?: BotProfileConfig;
   userCommands?: readonly BotCommand[];
+  ogfUserCommands?: readonly BotCommand[];
   adminCommands?: readonly BotCommand[];
   logoSvg?: string;
   getMeta?: (key: string) => Promise<string | null>;
   setMeta?: (key: string, value: string) => Promise<void>;
+  listOgfUserIds?: () => Promise<number[]>;
   renderLogoPng?: () => Promise<Buffer>;
   renderLogoJpeg?: (pngBuffer?: Buffer) => Promise<Buffer>;
 }
@@ -111,11 +119,13 @@ export function normalizePublicBaseUrl(
 export function computeProfileHash(params?: {
   profile?: BotProfileConfig;
   userCommands?: readonly BotCommand[];
+  ogfUserCommands?: readonly BotCommand[];
   adminCommands?: readonly BotCommand[];
   logoSvg?: string;
 }): string {
   const profile = params?.profile ?? BOT_PROFILE;
   const userCommands = params?.userCommands ?? USER_COMMANDS;
+  const ogfUserCommands = params?.ogfUserCommands ?? OGF_USER_COMMANDS;
   const adminCommands = params?.adminCommands ?? ADMIN_COMMANDS;
   const logoSvg = params?.logoSvg ?? getBotLogoSvg();
 
@@ -124,6 +134,7 @@ export function computeProfileHash(params?: {
     description: profile.description,
     shortDescription: profile.shortDescription,
     userCommands,
+    ogfUserCommands,
     adminCommands,
     logoSvg,
   });
@@ -192,16 +203,21 @@ export async function syncBotProfile(options?: {
     deps.api ?? (new Api(config.botToken) as unknown as BotSetupApi);
   const profile = deps.profile ?? BOT_PROFILE;
   const userCommands = deps.userCommands ?? USER_COMMANDS;
+  const ogfUserCommands = deps.ogfUserCommands ?? OGF_USER_COMMANDS;
   const adminCommands = deps.adminCommands ?? ADMIN_COMMANDS;
   const logoSvg = deps.logoSvg ?? getBotLogoSvg();
   const getMeta = deps.getMeta ?? ((key) => getMetaValue(key));
   const setMeta = deps.setMeta ?? ((key, val) => setMetaValue(key, val));
+  const fetchOgfUserIds =
+    deps.listOgfUserIds ??
+    (deps.getMeta ? async () => [] : () => listOgfAccessUserIds());
   const renderPng = deps.renderLogoPng ?? renderBotLogoPng;
   const renderJpeg = deps.renderLogoJpeg ?? renderBotLogoJpeg;
 
   const currentHash = computeProfileHash({
     profile,
     userCommands,
+    ogfUserCommands,
     adminCommands,
     logoSvg,
   });
@@ -287,6 +303,34 @@ export async function syncBotProfile(options?: {
         detail: msg,
       });
     }
+  }
+
+  // Шаг d2: команды ОГФ для одобренных пользователей с ogf_access = true
+  try {
+    const ogfUserIds = await fetchOgfUserIds();
+    for (const ogfUserId of ogfUserIds) {
+      if (config.adminIdSet.has(ogfUserId)) {
+        continue;
+      }
+      try {
+        await api.setMyCommands([...ogfUserCommands], {
+          scope: { type: 'chat', chat_id: ogfUserId },
+        });
+        results.push({ step: `setMyCommands (ogf ${ogfUserId})`, ok: true });
+      } catch (error) {
+        const msg = formatErrorMessage(error);
+        if (!/chat not found/i.test(msg)) {
+          coreStepsOk = false;
+        }
+        results.push({
+          step: `setMyCommands (ogf ${ogfUserId})`,
+          ok: false,
+          detail: msg,
+        });
+      }
+    }
+  } catch (error) {
+    console.error('Ошибка чтения списка пользователей ОГФ для меню команд:', error);
   }
 
   // Шаг e: кнопка меню слева от поля ввода (тип commands)

@@ -4,6 +4,7 @@ import { Api, InputFile } from 'grammy';
 import { getConfig, timingSafeEqualStrings, type AppConfig } from '../../lib/config';
 import {
   getExpiringStockRows,
+  getLatestOgfReport,
   getMetaValue,
   listApprovedUserIds,
   listSubscribers,
@@ -17,11 +18,13 @@ import {
   getStaleDays,
   parseLastSyncTimestamp,
 } from '../../lib/digest';
+import { evaluateOgfStaleReminder } from '../../lib/ogfSummary';
 import { DEFAULT_DIGEST_DAYS, getAlmatyTodayIso } from '../../lib/stockSearch';
 
 export { getStaleDays, parseLastSyncTimestamp };
 
 const DIGEST_LAST_DATE_META_KEY = 'digest_last_date';
+const OGF_LAST_REMINDER_DATE_META_KEY = 'ogf_last_reminder_date';
 const SEND_PAUSE_MS = 50;
 
 export interface DigestDependencies {
@@ -29,6 +32,7 @@ export interface DigestDependencies {
   getMeta?: (key: string) => Promise<string | null>;
   setMeta?: (key: string, value: string) => Promise<void>;
   getExpiringStock?: (cutoffIsoDate: string) => Promise<StockSeriesEntry[]>;
+  getLatestOgfReportDate?: () => Promise<string | null>;
   listSubscribers?: () => Promise<number[]>;
   listApprovedUserIds?: () => Promise<Set<number>>;
   unsubscribeUser?: (telegramId: number) => Promise<void>;
@@ -55,6 +59,8 @@ export interface DigestRunResult {
   пропущено: number;
   staleDays: number | null;
   notifiedAdmins: number;
+  ogfStaleDays?: number | null;
+  ogfNotifiedAdmins?: number;
 }
 
 /**
@@ -267,6 +273,58 @@ export async function runDigest(
     }
   }
 
+  // Проверка актуальности отчётов ОГФ: если последний отчёт раньше позавчерашнего дня (Asia/Almaty),
+  // напоминаем администраторам не чаще раза в день (meta.ogf_last_reminder_date)
+  let ogfStaleDays: number | null = null;
+  let ogfNotifiedAdmins = 0;
+  const fetchLatestOgfDate =
+    deps.getLatestOgfReportDate ??
+    (deps.getExpiringStock
+      ? async () => null
+      : async () => (await getLatestOgfReport())?.date_to ?? null);
+
+  try {
+    const [latestOgfDateTo, lastOgfReminderDate] = await Promise.all([
+      fetchLatestOgfDate(),
+      getMeta(OGF_LAST_REMINDER_DATE_META_KEY),
+    ]);
+    const ogfReminder = evaluateOgfStaleReminder(
+      latestOgfDateTo,
+      todayAlmatyIso,
+    );
+    if (ogfReminder) {
+      ogfStaleDays = ogfReminder.staleDays;
+      if (lastOgfReminderDate?.trim() !== todayAlmatyIso) {
+        const outcomes = await Promise.allSettled(
+          config.adminIds.map(async (adminId) => {
+            try {
+              await sendMessage(adminId, ogfReminder.message);
+              return true;
+            } catch (error) {
+              console.error(
+                `Не удалось отправить напоминание ОГФ администратору ${adminId}:`,
+                error,
+              );
+              return false;
+            }
+          }),
+        );
+
+        for (const outcome of outcomes) {
+          if (outcome.status === 'fulfilled' && outcome.value) {
+            ogfNotifiedAdmins += 1;
+          }
+        }
+
+        if (ogfNotifiedAdmins > 0 || config.adminIds.length === 0) {
+          await setMeta(OGF_LAST_REMINDER_DATE_META_KEY, todayAlmatyIso);
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Ошибка проверки актуальности отчётов ОГФ в cron:', error);
+  }
+
   return {
     ok: true,
     alreadySent: false,
@@ -277,6 +335,8 @@ export async function runDigest(
     пропущено: skipped,
     staleDays: report.staleDays,
     notifiedAdmins,
+    ogfStaleDays,
+    ogfNotifiedAdmins,
   };
 }
 

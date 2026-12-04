@@ -1,4 +1,5 @@
 import { InlineKeyboard, type Bot, type Context } from 'grammy';
+import { OGF_USER_COMMANDS } from './botProfile';
 import {
   formatSyncReport,
   syncBotProfile,
@@ -740,6 +741,18 @@ export function registerAccessControl(
       : await setUserOgfAccess({ telegramId: targetId, ogfAccess: true });
     void updated;
 
+    // Сразу открываем пользователю команды ОГФ (/ogf_subscribe, /ogf_unsubscribe) в меню Telegram
+    await bot.api
+      .setMyCommands([...OGF_USER_COMMANDS], {
+        scope: { type: 'chat', chat_id: targetId },
+      })
+      .catch((err) => {
+        console.error(
+          `Не удалось обновить меню команд ОГФ для пользователя ${targetId}:`,
+          err,
+        );
+      });
+
     await ctx.reply(`Доступ к модулю ОГФ выдан пользователю ${targetId}.`);
   });
 
@@ -768,6 +781,18 @@ export function registerAccessControl(
       await ctx.reply(`Пользователь ${targetId} не найден в базе.`);
       return;
     }
+
+    // Возвращаем пользователю стандартное меню команд по умолчанию
+    await bot.api
+      .deleteMyCommands({
+        scope: { type: 'chat', chat_id: targetId },
+      })
+      .catch((err) => {
+        console.error(
+          `Не удалось сбросить меню команд ОГФ для пользователя ${targetId}:`,
+          err,
+        );
+      });
 
     await ctx.reply(`Доступ к модулю ОГФ у пользователя ${targetId} отозван.`);
   });

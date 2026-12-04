@@ -22,17 +22,22 @@ import {
   getBotUser,
   getDigestDays,
   getExpiringStockRows,
+  getLatestOgfReport,
   getMetaValue,
   getOgfCardEntry,
   getOgfConsumption,
   getOgfDaily,
   getOgfLowDays,
+  getOgfPreviousSingleDayHistory,
   getOgfReportById,
+  getOgfReportSummaryData,
   getOgfStatsItemMeta,
+  getSingleDayOgfReportByDate,
   getStockCardRows,
   getUserState,
   listOgfCategories,
   listOgfReports,
+  listOgfSubscribers,
   replaceStock,
   saveOgfReport,
   saveOgfStatsUserState,
@@ -42,10 +47,12 @@ import {
   searchOgfItems,
   searchStockItems,
   setMetaValue,
+  setUserOgfSubscribed,
   setUserSearchMode,
   subscribeUser,
   toggleSubscriber,
   unsubscribeUser,
+  type BotUser,
   type OgfReportSummary,
   type ReplaceStockResult,
   type SaveOgfReportResult,
@@ -94,6 +101,13 @@ import {
   type OgfWindowSummary,
 } from '../lib/ogfSearch';
 import {
+  buildOgfSummaryMessages,
+  OGF_SUMMARY_TOP_EXPENSE_LIMIT,
+  parseOgfSummaryDateArg,
+  type OgfPreviousExpenseHistory,
+  type OgfSummaryReportRow,
+} from '../lib/ogfSummary';
+import {
   formatStockUploadReport,
   parseStockFile,
   StockImportError,
@@ -105,9 +119,12 @@ import {
   getAlmatyTodayIso,
   SEARCH_PAGE_SIZE,
 } from '../lib/stockSearch';
+import { isTelegramBlockedError } from './cron/digest';
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 МБ для JSON webhook
 const MAX_STOCK_FILE_BYTES = 20 * 1024 * 1024; // 20 МБ для файлов остатков
+const OGF_LAST_PUSHED_DATE_META_KEY = 'ogf_last_pushed_date';
+const OGF_PUSH_PAUSE_MS = 50;
 
 /**
  * Хранилище подписок на утреннюю рассылку (изолировано для тестирования).
@@ -192,6 +209,27 @@ export interface OgfBotStore {
   listReports?(limit?: number): Promise<OgfReportSummary[]>;
   getReportById?(id: number): Promise<OgfReportSummary | null>;
   deleteReport?(id: number): Promise<OgfReportSummary | null>;
+  getMeta?(key: string): Promise<string | null>;
+  setMeta?(key: string, value: string): Promise<void>;
+  setUserOgfSubscribed?(params: {
+    telegramId: number;
+    ogfSubscribed: boolean;
+    upsertApproved?: boolean;
+  }): Promise<BotUser | null>;
+  listOgfSubscribers?(): Promise<BotUser[]>;
+  getReportSummaryData?(reportId: number): Promise<{
+    report: OgfReportSummary;
+    rows: OgfSummaryReportRow[];
+    maxDateTo: string | null;
+  } | null>;
+  getLatestReport?(): Promise<OgfReportSummary | null>;
+  getSingleDayReportByDate?(isoDate: string): Promise<OgfReportSummary | null>;
+  getPreviousSingleDayHistory?(params: {
+    beforeDateIso: string;
+    days?: number;
+    codes: string[];
+  }): Promise<OgfPreviousExpenseHistory>;
+  sleep?(ms: number): Promise<void>;
 }
 
 export interface BotDependencies {
@@ -248,6 +286,14 @@ const defaultOgfStore: OgfBotStore = {
   listReports: (limit) => listOgfReports(limit),
   getReportById: (id) => getOgfReportById(id),
   deleteReport: (id) => deleteOgfReport(id),
+  getMeta: (key) => getMetaValue(key),
+  setMeta: (key, value) => setMetaValue(key, value),
+  setUserOgfSubscribed: (params) => setUserOgfSubscribed(params),
+  listOgfSubscribers: () => listOgfSubscribers(),
+  getReportSummaryData: (reportId) => getOgfReportSummaryData(reportId),
+  getLatestReport: () => getLatestOgfReport(),
+  getSingleDayReportByDate: (isoDate) => getSingleDayOgfReportByDate(isoDate),
+  getPreviousSingleDayHistory: (params) => getOgfPreviousSingleDayHistory(params),
 };
 
 /**
@@ -352,6 +398,11 @@ export function createBot(
     botDeps?.downloadDocument ??
     ((ctx, fileId) => downloadTelegramDocument(ctx, fileId, config.botToken));
 
+  const getUserRecord = (telegramId: number): Promise<BotUser | null> =>
+    accessDeps?.store
+      ? accessDeps.store.getBotUser(telegramId)
+      : getBotUser(telegramId);
+
   /**
    * Проверяет, доступен ли пользователю модуль ОГФ (админы всегда, остальные при ogf_access = true).
    */
@@ -363,6 +414,113 @@ export function createBot(
       getBotUser: (telegramId: number) => getBotUser(telegramId),
     };
     return hasOgfAccess(ctx.from.id, config, userStore);
+  }
+
+  /**
+   * Возвращает состояние подписки пользователя на сводку ОГФ.
+   */
+  async function getOgfSubscribedStatus(telegramId: number): Promise<boolean> {
+    const user = await getUserRecord(telegramId).catch(() => null);
+    return Boolean(user?.ogf_subscribed);
+  }
+
+  /**
+   * Включает или выключает подписку пользователя на сводку ОГФ.
+   */
+  async function updateOgfSubscription(
+    telegramId: number,
+    subscribed: boolean,
+  ): Promise<BotUser | null> {
+    const isAdmin = config.adminIdSet.has(telegramId);
+    if (ogfStore.setUserOgfSubscribed) {
+      return ogfStore.setUserOgfSubscribed({
+        telegramId,
+        ogfSubscribed: subscribed,
+        upsertApproved: isAdmin,
+      });
+    }
+    return setUserOgfSubscribed({
+      telegramId,
+      ogfSubscribed: subscribed,
+      upsertApproved: isAdmin,
+    });
+  }
+
+  /**
+   * Готовит сообщения сводки ОГФ (отдельно с суммами для админов и без сумм для остальных) по reportId.
+   */
+  async function prepareOgfSummaryPair(reportId: number): Promise<{
+    report: OgfReportSummary;
+    maxDateTo: string | null;
+    adminMessages: string[];
+    userMessages: string[];
+  } | null> {
+    const getSummaryDataFn = ogfStore.getReportSummaryData
+      ? ogfStore.getReportSummaryData
+      : botDeps?.ogf
+        ? null
+        : (id: number) => getOgfReportSummaryData(id);
+    if (!getSummaryDataFn) {
+      return null;
+    }
+
+    const summaryData = await getSummaryDataFn(reportId);
+    if (!summaryData) {
+      return null;
+    }
+
+    const { report, rows, maxDateTo } = summaryData;
+    const isSingleDay = report.date_from === report.date_to;
+    const topCodes = [...rows]
+      .filter((r) => r.expense_qty > 0)
+      .sort((a, b) => b.expense_qty - a.expense_qty)
+      .slice(0, OGF_SUMMARY_TOP_EXPENSE_LIMIT)
+      .map((r) => r.code);
+
+    const getPrevHistoryFn = ogfStore.getPreviousSingleDayHistory
+      ? ogfStore.getPreviousSingleDayHistory
+      : botDeps?.ogf
+        ? async () => ({ singleDayReportsCount: 0, prevExpenseByCode: {} })
+        : (p: { beforeDateIso: string; days?: number; codes: string[] }) =>
+            getOgfPreviousSingleDayHistory(p);
+
+    const [consumption30, lowDays, prevHistory] = await Promise.all([
+      ogfStore.getConsumption({ days: 30, category: null }),
+      ogfStore.getLowDays(),
+      isSingleDay && topCodes.length > 0
+        ? getPrevHistoryFn({
+            beforeDateIso: report.date_to,
+            days: 7,
+            codes: topCodes,
+          })
+        : Promise.resolve({ singleDayReportsCount: 0, prevExpenseByCode: {} }),
+    ]);
+
+    const adminMessages = buildOgfSummaryMessages({
+      dateFrom: report.date_from,
+      dateTo: report.date_to,
+      rows,
+      consumption30,
+      lowDays,
+      prevHistory,
+      isAdmin: true,
+    });
+    const userMessages = buildOgfSummaryMessages({
+      dateFrom: report.date_from,
+      dateTo: report.date_to,
+      rows,
+      consumption30,
+      lowDays,
+      prevHistory,
+      isAdmin: false,
+    });
+
+    return {
+      report,
+      maxDateTo,
+      adminMessages,
+      userMessages,
+    };
   }
 
   /**
@@ -479,11 +637,14 @@ export function createBot(
           });
           return;
         }
+        const isOgfSubscribed = ctx.from
+          ? await getOgfSubscribedStatus(ctx.from.id)
+          : false;
         await ctx.reply(
           '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:',
           {
             parse_mode: 'HTML',
-            reply_markup: createOgfMenuInlineKeyboard(),
+            reply_markup: createOgfMenuInlineKeyboard(isOgfSubscribed),
           },
         );
         return;
@@ -673,6 +834,95 @@ export function createBot(
     } catch (error) {
       console.error('Ошибка сохранения ogf_low_days (/ogf_days):', error);
       await ctx.reply('Не удалось сохранить настройку ОГФ. Попробуйте позже.');
+    }
+  });
+
+  // Подписка на сводку ОГФ (для админов и пользователей с ogf_access)
+  bot.command('ogf_subscribe', async (ctx: Context) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx.reply('У вас нет доступа к разделу ОГФ.');
+      return;
+    }
+    try {
+      await updateOgfSubscription(ctx.from.id, true);
+      await ctx.reply('Вы подписались на ежедневную сводку ОГФ.');
+    } catch (error) {
+      console.error('Ошибка подписки на сводку ОГФ (/ogf_subscribe):', error);
+      await ctx.reply('Не удалось оформить подписку на сводку ОГФ. Попробуйте позже.');
+    }
+  });
+
+  // Отписка от сводки ОГФ
+  bot.command('ogf_unsubscribe', async (ctx: Context) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx.reply('У вас нет доступа к разделу ОГФ.');
+      return;
+    }
+    try {
+      await updateOgfSubscription(ctx.from.id, false);
+      await ctx.reply('Вы отписались от сводки ОГФ.');
+    } catch (error) {
+      console.error('Ошибка отписки от сводки ОГФ (/ogf_unsubscribe):', error);
+      await ctx.reply('Не удалось отменить подписку на сводку ОГФ. Попробуйте позже.');
+    }
+  });
+
+  // Команда админа /ogf_summary [ДД.ММ.ГГГГ] — отправляет сводку только инициатору без изменения ogf_last_pushed_date
+  bot.command('ogf_summary', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    const parsed = parseOgfSummaryDateArg(ctx.message?.text);
+    if (!parsed.ok) {
+      await ctx.reply(
+        'Укажите дату в формате ДД.ММ.ГГГГ или вызовите команду без аргументов для последнего отчёта.\nПример: /ogf_summary 03.12.2026',
+      );
+      return;
+    }
+
+    try {
+      const getSingleByDateFn =
+        ogfStore.getSingleDayReportByDate ??
+        ((isoDate: string) => getSingleDayOgfReportByDate(isoDate));
+      const getLatestFn =
+        ogfStore.getLatestReport ?? (() => getLatestOgfReport());
+
+      const targetReport =
+        parsed.dateIso !== null
+          ? await getSingleByDateFn(parsed.dateIso)
+          : await getLatestFn();
+
+      if (!targetReport) {
+        if (parsed.dateIso !== null) {
+          await ctx.reply(
+            `Однодневный отчёт ОГФ за ${formatIsoDateRu(parsed.dateIso)} не найден.`,
+          );
+        } else {
+          await ctx.reply('Загруженных отчётов ОГФ пока нет.');
+        }
+        return;
+      }
+
+      const prepared = await prepareOgfSummaryPair(targetReport.id);
+      if (!prepared) {
+        await ctx.reply('Не удалось загрузить данные отчёта ОГФ для сводки.');
+        return;
+      }
+
+      for (const msgText of prepared.adminMessages) {
+        await ctx.reply(msgText, { parse_mode: 'HTML' });
+      }
+    } catch (error) {
+      console.error('Ошибка формирования сводки ОГФ (/ogf_summary):', error);
+      await ctx.reply('Не удалось сформировать сводку ОГФ. Попробуйте позже.');
     }
   });
 
@@ -870,6 +1120,7 @@ export function createBot(
 
     const caption = ctx.message?.caption?.trim() ?? '';
     const force = /\bforce\b/i.test(caption);
+    const pushSummary = /\bpush\b/i.test(caption);
 
     let fileBuffer: Buffer;
     try {
@@ -909,8 +1160,9 @@ export function createBot(
         return;
       }
 
+      let dbResult: SaveOgfReportResult;
       try {
-        const dbResult = await ogfStore.saveReport({
+        dbResult = await ogfStore.saveReport({
           dateFrom: ogfReport.dateFrom,
           dateTo: ogfReport.dateTo,
           warehouse: ogfReport.warehouse,
@@ -942,6 +1194,111 @@ export function createBot(
         await ctx.reply(
           `Произошла ошибка при сохранении отчёта ОГФ в базу данных. Существующие отчёты остаются без изменений.\n\n${safeDetail}`,
         );
+        return;
+      }
+
+      // Автоотправка сводки ОГФ подписчикам после загрузки однодневного отчёта с самой свежей датой
+      if (ogfReport.dateFrom === ogfReport.dateTo) {
+        try {
+          const getMetaFn =
+            ogfStore.getMeta ??
+            (botDeps?.ogf ? async () => null : (k: string) => getMetaValue(k));
+          const setMetaFn =
+            ogfStore.setMeta ??
+            (botDeps?.ogf
+              ? async () => {}
+              : (k: string, v: string) => setMetaValue(k, v));
+
+          const lastPushedDate = (
+            await getMetaFn(OGF_LAST_PUSHED_DATE_META_KEY)
+          )?.trim();
+
+          if (!lastPushedDate || ogfReport.dateTo > lastPushedDate || pushSummary) {
+            const prepared = await prepareOgfSummaryPair(dbResult.report_id);
+            if (
+              prepared &&
+              (!prepared.maxDateTo || ogfReport.dateTo >= prepared.maxDateTo)
+            ) {
+              const listSubsFn =
+                ogfStore.listOgfSubscribers ?? (() => listOgfSubscribers());
+              const rawSubscribers = await listSubsFn();
+
+              const seenIds = new Set<number>();
+              const eligibleRecipients: Array<{ chatId: number; isAdmin: boolean }> = [];
+
+              for (const sub of rawSubscribers) {
+                if (seenIds.has(sub.telegram_id)) {
+                  continue;
+                }
+                seenIds.add(sub.telegram_id);
+
+                // Перепроверяем актуальный статус и ogf_access перед отправкой
+                const fresh = accessDeps?.store
+                  ? await getUserRecord(sub.telegram_id).catch(() => null)
+                  : sub;
+                const isRecipientAdmin = config.adminIdSet.has(sub.telegram_id);
+                const hasAccess = isRecipientAdmin
+                  ? true
+                  : Boolean(
+                      fresh &&
+                        fresh.status === 'approved' &&
+                        fresh.ogf_access &&
+                        fresh.ogf_subscribed,
+                    );
+                if (hasAccess) {
+                  eligibleRecipients.push({
+                    chatId: sub.telegram_id,
+                    isAdmin: isRecipientAdmin,
+                  });
+                }
+              }
+
+              const sleepFn =
+                ogfStore.sleep ??
+                ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+              let sentCount = 0;
+
+              for (let i = 0; i < eligibleRecipients.length; i += 1) {
+                const recipient = eligibleRecipients[i];
+                if (i > 0 && OGF_PUSH_PAUSE_MS > 0) {
+                  await sleepFn(OGF_PUSH_PAUSE_MS);
+                }
+                const texts = recipient.isAdmin
+                  ? prepared.adminMessages
+                  : prepared.userMessages;
+                try {
+                  for (const msgText of texts) {
+                    await bot.api.sendMessage(recipient.chatId, msgText, {
+                      parse_mode: 'HTML',
+                    });
+                  }
+                  sentCount += 1;
+                } catch (sendError) {
+                  console.error(
+                    `Ошибка рассылки сводки ОГФ пользователю ${recipient.chatId}:`,
+                    sendError,
+                  );
+                  if (isTelegramBlockedError(sendError)) {
+                    await updateOgfSubscription(recipient.chatId, false).catch(
+                      (resetErr) => {
+                        console.error(
+                          `Не удалось сбросить ogf_subscribed для ${recipient.chatId}:`,
+                          resetErr,
+                        );
+                      },
+                    );
+                  }
+                }
+              }
+
+              if (eligibleRecipients.length === 0 || sentCount > 0) {
+                await setMetaFn(OGF_LAST_PUSHED_DATE_META_KEY, ogfReport.dateTo);
+              }
+            }
+          }
+        } catch (pushError) {
+          console.error('Ошибка автоотправки сводки ОГФ после загрузки:', pushError);
+        }
       }
       return;
     }
@@ -1289,8 +1646,8 @@ export function createBot(
     }
   }
 
-  // Инлайн-кнопки меню ОГФ: «🏥 Меню», «🔍 Остаток ОГФ», «📉 Скоро закончится», «📈 Топ расходов», «📊 Статистика»
-  bot.callbackQuery(/^ogf:menu:(home|search|low|top|stats)$/, async (ctx) => {
+  // Инлайн-кнопки меню ОГФ: «🏥 Меню», «🔍 Остаток ОГФ», «📉 Скоро закончится», «📈 Топ расходов», «📊 Статистика», «🔔 Сводка ОГФ»
+  bot.callbackQuery(/^ogf:menu:(home|search|low|top|stats|sub)$/, async (ctx) => {
     if (!ctx.from) {
       return;
     }
@@ -1307,8 +1664,9 @@ export function createBot(
     const section = ctx.match[1];
 
     if (section === 'home') {
+      const isOgfSubscribed = await getOgfSubscribedStatus(ctx.from.id);
       const homeText = '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:';
-      const markup = createOgfMenuInlineKeyboard();
+      const markup = createOgfMenuInlineKeyboard(isOgfSubscribed);
       try {
         await ctx.editMessageText(homeText, {
           parse_mode: 'HTML',
@@ -1324,6 +1682,43 @@ export function createBot(
         }
       }
       await ctx.answerCallbackQuery().catch(() => {});
+      return;
+    }
+
+    if (section === 'sub') {
+      try {
+        const currentSubscribed = await getOgfSubscribedStatus(ctx.from.id);
+        const nextSubscribed = !currentSubscribed;
+        await updateOgfSubscription(ctx.from.id, nextSubscribed);
+
+        const markup = createOgfMenuInlineKeyboard(nextSubscribed);
+        try {
+          await ctx.editMessageReplyMarkup({ reply_markup: markup });
+        } catch (editError) {
+          const msg = editError instanceof Error ? editError.message : '';
+          if (!/message is not modified/i.test(msg)) {
+            await ctx.reply('🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:', {
+              parse_mode: 'HTML',
+              reply_markup: markup,
+            });
+          }
+        }
+        await ctx
+          .answerCallbackQuery({
+            text: nextSubscribed
+              ? 'Подписка на сводку ОГФ включена'
+              : 'Подписка на сводку ОГФ выключена',
+          })
+          .catch(() => {});
+      } catch (error) {
+        console.error('Ошибка переключения подписки на сводку ОГФ (ogf:menu:sub):', error);
+        await ctx
+          .answerCallbackQuery({
+            text: 'Не удалось изменить подписку на сводку ОГФ. Попробуйте позже.',
+            show_alert: true,
+          })
+          .catch(() => {});
+      }
       return;
     }
 

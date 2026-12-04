@@ -58,14 +58,16 @@ create table if not exists bot_users (
   username text,
   status text not null check (status in ('pending', 'approved', 'blocked')),
   ogf_access boolean not null default false,
+  ogf_subscribed boolean not null default false,
   created_at timestamptz not null default now(),
   decided_at timestamptz,
   decided_by bigint,
   last_admin_notified_at timestamptz
 );
 
--- Миграция для существующих таблиц bot_users без колонки ogf_access
+-- Миграция для существующих таблиц bot_users без колонок модуля ОГФ
 alter table bot_users add column if not exists ogf_access boolean not null default false;
+alter table bot_users add column if not exists ogf_subscribed boolean not null default false;
 
 -- Таблица состояния последнего поискового запроса пользователя (основного, ОГФ и статистики ОГФ раздельно)
 create table if not exists user_state (

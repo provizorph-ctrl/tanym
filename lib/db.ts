@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getConfig } from './config';
+import { addDaysIso } from './digest';
 import type { OgfLedgerRowInput } from './ogfImport';
 import {
   OGF_LOW_DEFAULT_DAYS,
@@ -12,6 +13,11 @@ import {
   type OgfSearchItemSummary,
   type OgfStatsItemMeta,
 } from './ogfSearch';
+import type {
+  OgfPreviousExpenseAggregate,
+  OgfPreviousExpenseHistory,
+  OgfSummaryReportRow,
+} from './ogfSummary';
 import type { StockRowInput } from './stockImport';
 
 /**
@@ -28,6 +34,7 @@ export interface BotUser {
   username: string | null;
   status: BotUserStatus;
   ogf_access: boolean;
+  ogf_subscribed?: boolean;
   created_at: string;
   decided_at: string | null;
   decided_by: number | null;
@@ -1608,6 +1615,352 @@ export async function deleteOgfReport(
     warehouse: String(row.warehouse ?? ''),
     uploaded_at: String(row.uploaded_at ?? ''),
     items_count: Number(row.items_count) || 0,
+  };
+}
+
+/**
+ * Включает или выключает подписку пользователя на сводку ОГФ (колонка ogf_subscribed в bot_users).
+ * Для администраторов из ADMIN_IDS при отсутствии строки в bot_users создаёт запись со статусом approved.
+ */
+export async function setUserOgfSubscribed(
+  params: {
+    telegramId: number;
+    ogfSubscribed: boolean;
+    upsertApproved?: boolean;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<BotUser | null> {
+  const { data, error } = await db
+    .from('bot_users')
+    .update({ ogf_subscribed: params.ogfSubscribed })
+    .eq('telegram_id', params.telegramId)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка обновления ogf_subscribed в bot_users', error);
+  }
+
+  if (data || !params.upsertApproved) {
+    return data as BotUser | null;
+  }
+
+  const { data: upserted, error: upsertError } = await db
+    .from('bot_users')
+    .upsert(
+      {
+        telegram_id: params.telegramId,
+        status: 'approved',
+        ogf_access: true,
+        ogf_subscribed: params.ogfSubscribed,
+      },
+      { onConflict: 'telegram_id' },
+    )
+    .select('*')
+    .maybeSingle();
+
+  if (upsertError) {
+    throw formatDbError(
+      'Ошибка создания записи администратора для ogf_subscribed в bot_users',
+      upsertError,
+    );
+  }
+
+  return upserted as BotUser | null;
+}
+
+/**
+ * Возвращает список всех пользователей с включённой подпиской ogf_subscribed = true.
+ */
+export async function listOgfSubscribers(
+  db: SupabaseClient = getDb(),
+): Promise<BotUser[]> {
+  const batchSize = 1000;
+  const users: BotUser[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('bot_users')
+      .select('*')
+      .eq('ogf_subscribed', true)
+      .order('telegram_id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения подписчиков ОГФ из bot_users', error);
+    }
+
+    const batch = (data ?? []) as BotUser[];
+    users.push(...batch);
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return users;
+}
+
+/**
+ * Возвращает список Telegram ID одобренных пользователей с доступом к ОГФ (ogf_access = true).
+ */
+export async function listOgfAccessUserIds(
+  db: SupabaseClient = getDb(),
+): Promise<number[]> {
+  const batchSize = 1000;
+  const ids: number[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('bot_users')
+      .select('telegram_id')
+      .eq('status', 'approved')
+      .eq('ogf_access', true)
+      .order('telegram_id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения пользователей ОГФ из bot_users', error);
+    }
+
+    const batch = (data ?? []) as Array<{ telegram_id: number | string }>;
+    for (const row of batch) {
+      const id = Number(row.telegram_id);
+      if (Number.isSafeInteger(id) && id > 0) {
+        ids.push(id);
+      }
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return ids;
+}
+
+/**
+ * Возвращает последний загруженный отчёт ОГФ (с максимальным date_to) или null.
+ */
+export async function getLatestOgfReport(
+  db: SupabaseClient = getDb(),
+): Promise<OgfReportSummary | null> {
+  const { data, error } = await db
+    .from('ogf_reports')
+    .select('id, date_from, date_to, warehouse, uploaded_at, items_count')
+    .order('date_to', { ascending: false })
+    .order('date_from', { ascending: false })
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка чтения последнего отчёта ogf_reports', error);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    id: Number(row.id) || 0,
+    date_from: String(row.date_from ?? ''),
+    date_to: String(row.date_to ?? ''),
+    warehouse: String(row.warehouse ?? ''),
+    uploaded_at: String(row.uploaded_at ?? ''),
+    items_count: Number(row.items_count) || 0,
+  };
+}
+
+/**
+ * Находит однодневный отчёт ОГФ (date_from = date_to = isoDate) или возвращает null.
+ */
+export async function getSingleDayOgfReportByDate(
+  isoDate: string,
+  db: SupabaseClient = getDb(),
+): Promise<OgfReportSummary | null> {
+  const { data, error } = await db
+    .from('ogf_reports')
+    .select('id, date_from, date_to, warehouse, uploaded_at, items_count')
+    .eq('date_from', isoDate)
+    .eq('date_to', isoDate)
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка поиска однодневного отчёта ogf_reports', error);
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  const row = data as Record<string, unknown>;
+  return {
+    id: Number(row.id) || 0,
+    date_from: String(row.date_from ?? ''),
+    date_to: String(row.date_to ?? ''),
+    warehouse: String(row.warehouse ?? ''),
+    uploaded_at: String(row.uploaded_at ?? ''),
+    items_count: Number(row.items_count) || 0,
+  };
+}
+
+/**
+ * Загружает метаданные отчёта ОГФ, все его позиции (ogf_ledger) и максимальную дату среди всех отчётов.
+ */
+export async function getOgfReportSummaryData(
+  reportId: number,
+  db: SupabaseClient = getDb(),
+): Promise<{
+  report: OgfReportSummary;
+  rows: OgfSummaryReportRow[];
+  maxDateTo: string | null;
+} | null> {
+  const report = await getOgfReportById(reportId, db);
+  if (!report) {
+    return null;
+  }
+
+  const latest = await getLatestOgfReport(db);
+  const maxDateTo = latest?.date_to ?? report.date_to;
+
+  const batchSize = 1000;
+  const rows: OgfSummaryReportRow[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('ogf_ledger')
+      .select(
+        'code, name, unit, category, expense_qty, expense_sum, receipt_qty, closing_qty',
+      )
+      .eq('report_id', reportId)
+      .order('id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения позиций ogf_ledger для сводки', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const r of batch) {
+      rows.push({
+        code: String(r.code ?? ''),
+        name: String(r.name ?? ''),
+        unit: String(r.unit ?? ''),
+        category: r.category ? String(r.category) : null,
+        expense_qty: Number(r.expense_qty) || 0,
+        expense_sum: Number(r.expense_sum) || 0,
+        receipt_qty: Number(r.receipt_qty) || 0,
+        closing_qty: Number(r.closing_qty) || 0,
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return { report, rows, maxDateTo };
+}
+
+/**
+ * Собирает историю расхода по кодам за предыдущие N дней (по умолчанию 7)
+ * исключительно по однодневным отчётам (date_from = date_to) до указанной даты.
+ */
+export async function getOgfPreviousSingleDayHistory(
+  params: {
+    beforeDateIso: string;
+    days?: number;
+    codes: string[];
+  },
+  db: SupabaseClient = getDb(),
+): Promise<OgfPreviousExpenseHistory> {
+  const days = params.days ?? 7;
+  const fromIso = addDaysIso(params.beforeDateIso, -days);
+  const toIso = addDaysIso(params.beforeDateIso, -1);
+
+  const { data: reportsData, error: repErr } = await db
+    .from('ogf_reports')
+    .select('id, date_from, date_to')
+    .gte('date_from', fromIso)
+    .lte('date_to', toIso);
+
+  if (repErr) {
+    throw formatDbError(
+      'Ошибка чтения предыдущих отчётов ogf_reports для анализа аномалий',
+      repErr,
+    );
+  }
+
+  const singleDayIds = ((reportsData ?? []) as Array<Record<string, unknown>>)
+    .filter(
+      (r) =>
+        String(r.date_from ?? '') === String(r.date_to ?? '') &&
+        String(r.date_from ?? '') >= fromIso &&
+        String(r.date_to ?? '') <= toIso,
+    )
+    .map((r) => Number(r.id))
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+
+  if (singleDayIds.length < 5 || params.codes.length === 0) {
+    return {
+      singleDayReportsCount: singleDayIds.length,
+      prevExpenseByCode: {},
+    };
+  }
+
+  const uniqueCodes = Array.from(new Set(params.codes));
+  const prevExpenseByCode: Record<string, OgfPreviousExpenseAggregate> = {};
+  const batchSize = 1000;
+  let offset = 0;
+
+  while (true) {
+    const { data: ledgerData, error: ledErr } = await db
+      .from('ogf_ledger')
+      .select('code, expense_qty')
+      .in('report_id', singleDayIds)
+      .in('code', uniqueCodes)
+      .order('id', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (ledErr) {
+      throw formatDbError(
+        'Ошибка чтения предыдущих расходов ogf_ledger для анализа аномалий',
+        ledErr,
+      );
+    }
+
+    const batch = (ledgerData ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      const code = String(row.code ?? '');
+      if (!code) {
+        continue;
+      }
+      const qty = Number(row.expense_qty) || 0;
+      const prev = prevExpenseByCode[code] ?? { sum: 0, count: 0 };
+      prev.sum += qty;
+      prev.count += 1;
+      prevExpenseByCode[code] = prev;
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return {
+    singleDayReportsCount: singleDayIds.length,
+    prevExpenseByCode,
   };
 }
 
