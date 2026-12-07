@@ -441,12 +441,28 @@ create index if not exists idx_ogf_ledger_name_norm_trgm
 create index if not exists idx_ogf_ledger_mnn_norm_trgm
   on ogf_ledger using gin (public.norm_text(mnn) gin_trgm_ops);
 
+-- Каталог номенклатуры ОГФ (сохраняет последние непустые category и mnn по коду)
+create table if not exists ogf_items (
+  code text primary key,
+  name text not null default '',
+  unit text not null default '',
+  category text,
+  mnn text,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_ogf_items_category
+  on ogf_items (category);
+
 -- Включаем RLS на таблицах ОГФ без публичных политик (доступ только через service_role)
 alter table ogf_reports enable row level security;
 alter table ogf_ledger enable row level security;
+alter table ogf_items enable row level security;
 
 revoke all on public.ogf_reports from public, anon, authenticated;
 revoke all on public.ogf_ledger from public, anon, authenticated;
+revoke all on public.ogf_items from public, anon, authenticated;
+grant select, insert, update, delete on public.ogf_items to service_role;
 
 -- Текущие остатки ОГФ по последнему отчёту (по максимальному date_to) с closing_qty > 0
 create or replace view public.ogf_stock_current
@@ -460,8 +476,8 @@ select
   l.code,
   l.name,
   l.unit,
-  l.category,
-  l.mnn,
+  coalesce(nullif(btrim(l.category), ''), i.category) as category,
+  coalesce(nullif(btrim(l.mnn), ''), i.mnn) as mnn,
   l.price,
   l.opening_qty,
   l.opening_sum,
@@ -474,6 +490,8 @@ select
 from public.ogf_ledger l
 join public.ogf_reports r
   on r.id = l.report_id
+left join public.ogf_items i
+  on i.code = l.code
 where r.id = (
   select r2.id
   from public.ogf_reports r2
@@ -505,6 +523,7 @@ declare
   v_overlap_list text;
   v_report_id bigint;
   v_items_count int;
+  v_uncategorized_count int := 0;
   v_replaced boolean := false;
 begin
   if p_date_from is null or p_date_to is null or p_date_from > p_date_to then
@@ -522,6 +541,7 @@ begin
 
   lock table public.ogf_reports in exclusive mode;
   lock table public.ogf_ledger in exclusive mode;
+  lock table public.ogf_items in exclusive mode;
 
   -- Проверяем точное совпадение периода (его всегда заменяем)
   select r.id
@@ -578,8 +598,8 @@ begin
     r->>'code',
     r->>'name',
     r->>'unit',
-    nullif(r->>'category', ''),
-    nullif(r->>'mnn', ''),
+    nullif(btrim(r->>'category'), ''),
+    nullif(btrim(r->>'mnn'), ''),
     nullif(r->>'price', '')::numeric,
     coalesce(nullif(r->>'opening_qty', '')::numeric, 0),
     coalesce(nullif(r->>'opening_sum', '')::numeric, 0),
@@ -591,11 +611,39 @@ begin
     coalesce(nullif(r->>'closing_sum', '')::numeric, 0)
   from jsonb_array_elements(p_rows) as r;
 
+  -- Обновляем каталог номенклатуры ogf_items, не затирая существующие непустые category и mnn
+  insert into public.ogf_items (code, name, unit, category, mnn, updated_at)
+  select distinct on (btrim(r->>'code'))
+    btrim(r->>'code'),
+    coalesce(nullif(btrim(r->>'name'), ''), ''),
+    coalesce(nullif(btrim(r->>'unit'), ''), ''),
+    nullif(btrim(r->>'category'), ''),
+    nullif(btrim(r->>'mnn'), ''),
+    now()
+  from jsonb_array_elements(p_rows) as r
+  where nullif(btrim(r->>'code'), '') is not null
+  order by btrim(r->>'code')
+  on conflict (code) do update set
+    name = coalesce(nullif(btrim(excluded.name), ''), ogf_items.name),
+    unit = coalesce(nullif(btrim(excluded.unit), ''), ogf_items.unit),
+    category = coalesce(nullif(btrim(excluded.category), ''), ogf_items.category),
+    mnn = coalesce(nullif(btrim(excluded.mnn), ''), ogf_items.mnn),
+    updated_at = now();
+
+  -- Считаем позиции загруженного отчёта, оставшиеся без категории после сверки с ogf_items
+  select count(*)::int
+  into v_uncategorized_count
+  from public.ogf_ledger l
+  left join public.ogf_items i on i.code = l.code
+  where l.report_id = v_report_id
+    and nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') is null;
+
   return jsonb_build_object(
     'report_id', v_report_id,
     'replaced', v_replaced,
     'items_count', v_items_count,
-    'overlapped_periods', coalesce(v_overlap_list, '')
+    'overlapped_periods', coalesce(v_overlap_list, ''),
+    'uncategorized_count', coalesce(v_uncategorized_count, 0)
   );
 end;
 $$;
@@ -807,10 +855,11 @@ begin
       l.code as item_code,
       l.name as item_name,
       l.unit as item_unit,
-      l.category as item_category,
-      l.mnn as item_mnn
+      coalesce(nullif(btrim(l.category), ''), i.category) as item_category,
+      coalesce(nullif(btrim(l.mnn), ''), i.mnn) as item_mnn
     from public.ogf_ledger l
     join win_reports wr on wr.id = l.report_id
+    left join public.ogf_items i on i.code = l.code
     order by l.code, wr.date_to desc, wr.date_from desc, wr.id desc
   ),
   latest_closing as (
@@ -1001,9 +1050,10 @@ begin
       l.code,
       l.name,
       l.unit,
-      l.mnn
+      coalesce(nullif(btrim(l.mnn), ''), i.mnn) as mnn
     from public.ogf_ledger l
     join public.ogf_reports r on r.id = l.report_id
+    left join public.ogf_items i on i.code = l.code
     order by l.code, r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
   ),
   latest_closing as (
@@ -1163,9 +1213,10 @@ begin
       l.code as item_code,
       l.name as item_name,
       l.unit as item_unit,
-      l.category as item_category
+      coalesce(nullif(btrim(l.category), ''), i.category) as item_category
     from public.ogf_ledger l
     join in_week_reports wr on wr.id = l.report_id
+    left join public.ogf_items i on i.code = l.code
     order by l.code, wr.date_to desc, wr.date_from desc, wr.uploaded_at desc, wr.id desc
   )
   select
@@ -1424,9 +1475,10 @@ begin
       l.code as item_code,
       l.name as item_name,
       l.unit as item_unit,
-      l.category as item_category
+      coalesce(nullif(btrim(l.category), ''), i.category) as item_category
     from public.ogf_ledger l
     join public.ogf_reports r on r.id = l.report_id
+    left join public.ogf_items i on i.code = l.code
     order by l.code, r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
   ),
   latest_closing as (
@@ -1652,25 +1704,27 @@ begin
   ),
   last_money_cat as (
     select
-      nullif(btrim(l.category), '') as cat_name,
+      nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') as cat_name,
       sum(l.expense_sum)::numeric as cur_sum
     from public.ogf_ledger l
     join in_week_reports wr on wr.id = l.report_id
+    left join public.ogf_items i on i.code = l.code
     where v_last_week_start is not null
       and wr.w_start = v_last_week_start
-      and nullif(btrim(l.category), '') is not null
-    group by nullif(btrim(l.category), '')
+      and nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') is not null
+    group by nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '')
   ),
   prev_money_cat as (
     select
-      nullif(btrim(l.category), '') as cat_name,
+      nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') as cat_name,
       (sum(l.expense_sum) / nullif(v_prev_week_count, 0))::numeric as base_sum
     from public.ogf_ledger l
     join in_week_reports wr on wr.id = l.report_id
     join prev_week_starts pw on pw.w_start = wr.w_start
+    left join public.ogf_items i on i.code = l.code
     where v_prev_week_count >= 3
-      and nullif(btrim(l.category), '') is not null
-    group by nullif(btrim(l.category), '')
+      and nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') is not null
+    group by nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '')
   ),
   money_jump_anomalies as (
     select
@@ -1794,6 +1848,56 @@ where coalesce(btrim(l.code), '') = ''
      where r.id = l.report_id
        and lower(btrim(l.name)) = lower(btrim(r.warehouse))
    );
+
+-- Миграция заполнения каталога ogf_items из уже загруженных отчётов ogf_ledger
+-- (для каждого code берётся последнее непустое значение category и mnn)
+with latest_base as (
+  select distinct on (btrim(l.code))
+    btrim(l.code) as code,
+    btrim(l.name) as name,
+    btrim(l.unit) as unit
+  from public.ogf_ledger l
+  join public.ogf_reports r on r.id = l.report_id
+  where nullif(btrim(l.code), '') is not null
+  order by btrim(l.code), r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+),
+latest_cat as (
+  select distinct on (btrim(l.code))
+    btrim(l.code) as code,
+    nullif(btrim(l.category), '') as category
+  from public.ogf_ledger l
+  join public.ogf_reports r on r.id = l.report_id
+  where nullif(btrim(l.code), '') is not null
+    and nullif(btrim(l.category), '') is not null
+  order by btrim(l.code), r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+),
+latest_mnn as (
+  select distinct on (btrim(l.code))
+    btrim(l.code) as code,
+    nullif(btrim(l.mnn), '') as mnn
+  from public.ogf_ledger l
+  join public.ogf_reports r on r.id = l.report_id
+  where nullif(btrim(l.code), '') is not null
+    and nullif(btrim(l.mnn), '') is not null
+  order by btrim(l.code), r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+)
+insert into public.ogf_items (code, name, unit, category, mnn, updated_at)
+select
+  lb.code,
+  coalesce(lb.name, ''),
+  coalesce(lb.unit, ''),
+  lc.category,
+  lm.mnn,
+  now()
+from latest_base lb
+left join latest_cat lc on lc.code = lb.code
+left join latest_mnn lm on lm.code = lb.code
+on conflict (code) do update set
+  name = coalesce(nullif(btrim(excluded.name), ''), ogf_items.name),
+  unit = coalesce(nullif(btrim(excluded.unit), ''), ogf_items.unit),
+  category = coalesce(nullif(btrim(excluded.category), ''), ogf_items.category),
+  mnn = coalesce(nullif(btrim(excluded.mnn), ''), ogf_items.mnn),
+  updated_at = now();
 
 -- Обновляем кэш схемы PostgREST, чтобы новые таблицы, колонки и RPC сразу стали доступны API
 notify pgrst, 'reload schema';

@@ -1589,10 +1589,19 @@ export async function parseOgfXlsxFile(
  */
 export function formatOgfUploadReport(
   report: OgfImportReport,
-  dbResult: { replaced: boolean; overlapped_periods?: string },
+  dbResult: {
+    replaced: boolean;
+    overlapped_periods?: string;
+    uncategorized_count?: number;
+  },
 ): string {
   const periodDays = countPeriodDaysInclusive(report.dateFrom, report.dateTo);
   const periodStr = `${formatIsoDateRu(report.dateFrom)}–${formatIsoDateRu(report.dateTo)} (${periodDays} дн.)`;
+  const uncategorizedCount =
+    typeof dbResult.uncategorized_count === 'number' &&
+    Number.isFinite(dbResult.uncategorized_count)
+      ? Math.max(0, Math.trunc(dbResult.uncategorized_count))
+      : report.rows.filter((row) => !row.category || !row.category.trim()).length;
 
   let totalsLine: string;
   if (!report.totalsCheck.totalRowFound) {
@@ -1613,6 +1622,7 @@ export function formatOgfUploadReport(
     `• Период: ${periodStr}`,
     `• Склад: ${report.warehouse}`,
     `• Позиций: ${report.itemsCount}`,
+    `• Позиций без категории: ${uncategorizedCount}`,
     `• Пропущено нетоварных строк: ${report.skippedNonItemCount}`,
     `• С расходом: ${report.withExpenseCount}`,
     `• С приходом: ${report.withReceiptCount}`,

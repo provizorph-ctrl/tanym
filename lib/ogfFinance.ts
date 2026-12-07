@@ -2,6 +2,7 @@ import { InlineKeyboard } from 'grammy';
 import { addDaysIso } from './digest';
 import {
   computeOgfAnalysisMetaFromReports,
+  DEFAULT_OGF_PARAMS,
   getIsoWeekStartAlmaty,
   type OgfAnalysisMeta,
   type OgfWeekCoverage,
@@ -14,9 +15,11 @@ import { escapeTelegramHtml, truncateLabel } from './stockSearch';
 const MAX_TELEGRAM_MESSAGE_LEN = 4096;
 const MONEY_DIFF_EPSILON = 0.005;
 const ABC_BOUNDARY_EPSILON = 1e-9;
+const MAIN_VIEW_MAX_NAME_LEN = 40;
+const MAIN_VIEW_MAX_LINES = 12;
 
 /**
- * Допустимые фильтры категорий в разделе «📈 Динамика».
+ * Допустимые фильтры категорий в разделах «📈 Динамика» и «💰 Деньги и ABC».
  */
 export type OgfDynamicsCategoryFilter = 'all' | 'drugs' | 'imn' | 'dis';
 
@@ -25,11 +28,23 @@ export type OgfDynamicsCategoryFilter = 'all' | 'drugs' | 'imn' | 'dis';
  */
 export type OgfPeriodPreset = '1w' | '4w' | '8w';
 
+/**
+ * Режим экрана «💰 Деньги и ABC»: краткая выжимка («Главное») или развёрнутый отчёт («Подробно»).
+ */
+export type OgfMoneyViewMode = 'main' | 'detail';
+
 export const OGF_DYNAMICS_FILTER_LABELS: Record<OgfDynamicsCategoryFilter, string> = {
   all: 'Всего',
   drugs: 'Лекарства',
   imn: 'ИМН',
   dis: 'Дезсредства',
+};
+
+export const OGF_MONEY_CATEGORY_LABELS: Record<OgfDynamicsCategoryFilter, string> = {
+  drugs: 'Лекарства',
+  imn: 'ИМН',
+  dis: 'Дезсредства',
+  all: 'Всё',
 };
 
 export const OGF_DYNAMICS_FILTER_ORDER: readonly OgfDynamicsCategoryFilter[] = [
@@ -38,6 +53,23 @@ export const OGF_DYNAMICS_FILTER_ORDER: readonly OgfDynamicsCategoryFilter[] = [
   'imn',
   'dis',
 ];
+
+export const OGF_MONEY_CATEGORY_ORDER: readonly OgfDynamicsCategoryFilter[] = [
+  'drugs',
+  'imn',
+  'dis',
+  'all',
+];
+
+export const OGF_MONEY_DEFAULT_PRESET_BY_CATEGORY: Record<
+  OgfDynamicsCategoryFilter,
+  OgfPeriodPreset
+> = {
+  drugs: '4w',
+  imn: '8w',
+  dis: '8w',
+  all: '4w',
+};
 
 export const OGF_PERIOD_PRESET_DAYS: Record<OgfPeriodPreset, number> = {
   '1w': 7,
@@ -50,6 +82,21 @@ export const OGF_PERIOD_PRESET_LABELS: Record<OgfPeriodPreset, string> = {
   '4w': '4 недели',
   '8w': '8 недель',
 };
+
+export const OGF_PERIOD_SHORT_LABELS: Record<OgfPeriodPreset, string> = {
+  '1w': '1 нед',
+  '4w': '4 нед',
+  '8w': '8 нед',
+};
+
+/**
+ * Справочная запись каталога ogf_items для подстраховки пустых category и mnn.
+ */
+export interface OgfCatalogItemMeta {
+  code: string;
+  category?: string | null;
+  mnn?: string | null;
+}
 
 /**
  * Описание отчёта ОГФ для финансовой аналитики и выгрузки Excel.
@@ -132,6 +179,28 @@ export interface OgfMoneyItemRow {
 }
 
 /**
+ * Сгруппированные показатели по ключу сравнения (нормализованный МНН или код при пустом МНН).
+ */
+export interface OgfMoneyKeyRow {
+  key: string;
+  baseName: string;
+  displayName: string;
+  names: string[];
+  codes: string[];
+  formsCount: number;
+  category: string;
+  expenseSum: number;
+  sharePct: number;
+  cumulativeSharePct: number;
+  abcClass: OgfAbcClass;
+  prevExpenseSum: number;
+  diffSum: number;
+  changePct: number | null;
+  prevActiveWeeksCount: number;
+  isOneOffPrevExpense: boolean;
+}
+
+/**
  * Разбивка расхода по категории товаров.
  */
 export interface OgfMoneyCategoryRow {
@@ -170,6 +239,9 @@ export interface OgfPeriodWeekColumn {
  * Полный результат денежного и ABC-анализа за период (используется и в боте, и в Excel).
  */
 export interface OgfPeriodAnalytics {
+  categoryFilter: OgfDynamicsCategoryFilter;
+  categoryLabel: string;
+  ogfMinSum: number;
   dateFrom: string;
   dateTo: string;
   periodDays: number;
@@ -188,10 +260,14 @@ export interface OgfPeriodAnalytics {
   categories: OgfMoneyCategoryRow[];
   abcSummary: OgfAbcGroupSummary[];
   activeItemsCount: number;
+  activeKeysCount: number;
   items: OgfMoneyItemRow[];
-  topAItems: OgfMoneyItemRow[];
-  topGrowth: OgfMoneyItemRow[];
-  topDecline: OgfMoneyItemRow[];
+  mnnRows: OgfMoneyKeyRow[];
+  topAItems: OgfMoneyKeyRow[];
+  topGrowth: OgfMoneyKeyRow[];
+  topDecline: OgfMoneyKeyRow[];
+  stoppedItems: OgfMoneyKeyRow[];
+  stoppedCount: number;
   weekColumns: OgfPeriodWeekColumn[];
   weeklyMoneyByCode: Record<string, Record<string, number>>;
   singleDayDates: string[];
@@ -384,9 +460,10 @@ export function matchesOgfDynamicsCategory(
     case 'dis':
       return (
         clean === 'дезсредства' ||
-        clean.includes('дезсредств') ||
+        clean.includes('дезсред') ||
         clean.includes('дезинф') ||
-        clean.includes('дез.средств')
+        clean.includes('дез.средств') ||
+        clean.includes('дез. средств')
       );
   }
 }
@@ -624,17 +701,94 @@ export function formatOgfDynamicsView(result: OgfDynamicsResult): {
 }
 
 /**
- * Вычисляет полный денежный, категорийный, ABC и сравнительный анализ за произвольный период [dateFrom..dateTo]
- * и сразу за равный по длине предыдущий период [prevFrom..prevTo].
- * Натуральные количества разных единиц измерения не суммируются между собой — сравнение позиций ведётся только в деньгах.
+ * Нормализует ключ сравнения периодов: нормализованный МНН (нижний регистр, обрезка и схлопывание пробелов),
+ * а при пустом МНН — код позиции.
+ */
+export function normalizeOgfComparisonKey(
+  mnn: string | null | undefined,
+  code: string,
+): { mapKey: string; key: string; isMnnKey: boolean } {
+  const normMnn = (mnn ?? '')
+    .replace(/[\u00A0\u202F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  const cleanCode = code.trim();
+  if (normMnn.length > 0) {
+    return { mapKey: `mnn:${normMnn}`, key: normMnn, isMnnKey: true };
+  }
+  return { mapKey: `code:${cleanCode}`, key: cleanCode, isMnnKey: false };
+}
+
+/**
+ * Обрезает отображаемое название ключа до maxLen символов, сохраняя суффикс « (N форм)» при его наличии.
+ */
+export function formatOgfKeyDisplayLabel(
+  row: Pick<OgfMoneyKeyRow, 'baseName' | 'displayName' | 'formsCount'>,
+  maxLen: number,
+): string {
+  if (row.displayName.length <= maxLen) {
+    return row.displayName;
+  }
+  if (row.formsCount > 1) {
+    const suffix = ` (${row.formsCount} форм)`;
+    if (maxLen > suffix.length + 3) {
+      return `${truncateLabel(row.baseName, maxLen - suffix.length)}${suffix}`;
+    }
+  }
+  return truncateLabel(row.displayName, maxLen);
+}
+
+/**
+ * Вычисляет полный денежный, категорийный, ABC (по ключу МНН/код) и сравнительный анализ
+ * за период [dateFrom..dateTo] и предшествующий равный период [prevFrom..prevTo].
+ * Натуральные количества разных единиц измерения не суммируются между собой — сравнение ведётся в деньгах (в учётных ценах).
  */
 export function computeOgfPeriodAnalytics(params: {
   dateFrom: string;
   dateTo: string;
   reports: OgfFinanceReportInput[];
   ledger: OgfFinanceLedgerInput[];
+  categoryFilter?: OgfDynamicsCategoryFilter;
+  itemsCatalog?:
+    | OgfCatalogItemMeta[]
+    | Map<string, Pick<OgfCatalogItemMeta, 'category' | 'mnn'>>;
+  ogfMinSum?: number;
 }): OgfPeriodAnalytics {
   const { dateFrom, dateTo, reports, ledger } = params;
+  const categoryFilter: OgfDynamicsCategoryFilter = params.categoryFilter ?? 'all';
+  const categoryLabel = OGF_MONEY_CATEGORY_LABELS[categoryFilter];
+  const ogfMinSum =
+    typeof params.ogfMinSum === 'number' &&
+    Number.isFinite(params.ogfMinSum) &&
+    params.ogfMinSum >= 0
+      ? params.ogfMinSum
+      : DEFAULT_OGF_PARAMS.ogf_min_sum;
+
+  const catalogByCode = new Map<
+    string,
+    { category: string | null; mnn: string | null }
+  >();
+  if (params.itemsCatalog instanceof Map) {
+    for (const [code, meta] of params.itemsCatalog.entries()) {
+      catalogByCode.set(code, {
+        category: meta.category?.trim() || null,
+        mnn: meta.mnn?.trim() || null,
+      });
+    }
+  } else if (Array.isArray(params.itemsCatalog)) {
+    for (const meta of params.itemsCatalog) {
+      const code = meta.code.trim();
+      if (!code) {
+        continue;
+      }
+      catalogByCode.set(code, {
+        category: meta.category?.trim() || null,
+        mnn: meta.mnn?.trim() || null,
+      });
+    }
+  }
+
   const periodDays = Math.max(1, countPeriodDaysInclusive(dateFrom, dateTo));
   const prevTo = addDaysIso(dateFrom, -1);
   const prevFrom = addDaysIso(dateFrom, -periodDays);
@@ -643,6 +797,7 @@ export function computeOgfPeriodAnalytics(params: {
   const prevReportsById = new Map<number, OgfFinanceReportInput>();
   const curCoveredDates = new Set<string>();
   const prevCoveredDates = new Set<string>();
+  const prevCoveredWeeks = new Set<string>();
   let crossedCurReportsCount = 0;
   let crossedPrevReportsCount = 0;
 
@@ -660,6 +815,7 @@ export function computeOgfPeriodAnalytics(params: {
       prevReportsById.set(rep.id, rep);
       for (const d of expandDateRangeIso(rep.date_from, rep.date_to)) {
         prevCoveredDates.add(d);
+        prevCoveredWeeks.add(getIsoWeekStartAlmaty(d));
       }
     } else if (rep.date_from <= prevTo && rep.date_to >= prevFrom) {
       crossedPrevReportsCount += 1;
@@ -698,10 +854,12 @@ export function computeOgfPeriodAnalytics(params: {
     unit: string;
     sortKey: string;
     isCurrentMeta: boolean;
+    rowOccurrences: number;
     expenseQty: number;
     expenseSum: number;
     prevExpenseQty: number;
     prevExpenseSum: number;
+    prevActiveWeeks: Set<string>;
   }
 
   const itemsMap = new Map<string, ItemAccumulator>();
@@ -715,36 +873,56 @@ export function computeOgfPeriodAnalytics(params: {
       continue;
     }
 
+    // Категория берётся из строки ogf_ledger, а если пусто — из каталога ogf_items
+    const catalogMeta = catalogByCode.get(row.code);
+    const rawResolvedCategory =
+      row.category?.trim() || catalogMeta?.category || '';
+    if (!matchesOgfDynamicsCategory(rawResolvedCategory, categoryFilter)) {
+      continue;
+    }
+
     const rep = (curRep ?? prevRep)!;
     const sortKey = `${rep.date_to}|${rep.date_from}|${String(rep.id).padStart(10, '0')}`;
-    const cleanCat = row.category?.trim() || 'Без категории';
+    const cleanCat = rawResolvedCategory || 'Без категории';
+    const resolvedMnn = row.mnn?.trim() || catalogMeta?.mnn || null;
 
     let acc = itemsMap.get(row.code);
     if (!acc) {
       acc = {
         code: row.code,
         name: row.name,
-        mnn: row.mnn ?? null,
+        mnn: resolvedMnn,
         category: cleanCat,
         unit: row.unit,
         sortKey,
         isCurrentMeta: Boolean(curRep),
+        rowOccurrences: 1,
         expenseQty: 0,
         expenseSum: 0,
         prevExpenseQty: 0,
         prevExpenseSum: 0,
+        prevActiveWeeks: new Set<string>(),
       };
       itemsMap.set(row.code, acc);
-    } else if (
-      (Boolean(curRep) && !acc.isCurrentMeta) ||
-      (Boolean(curRep) === acc.isCurrentMeta && sortKey > acc.sortKey)
-    ) {
-      acc.name = row.name;
-      acc.mnn = row.mnn ?? null;
-      acc.category = cleanCat;
-      acc.unit = row.unit;
-      acc.sortKey = sortKey;
-      acc.isCurrentMeta = Boolean(curRep);
+    } else {
+      acc.rowOccurrences += 1;
+      if (
+        (Boolean(curRep) && !acc.isCurrentMeta) ||
+        (Boolean(curRep) === acc.isCurrentMeta && sortKey > acc.sortKey)
+      ) {
+        acc.name = row.name;
+        if (resolvedMnn) {
+          acc.mnn = resolvedMnn;
+        }
+        if (rawResolvedCategory || acc.category === 'Без категории') {
+          acc.category = cleanCat;
+        }
+        acc.unit = row.unit;
+        acc.sortKey = sortKey;
+        acc.isCurrentMeta = Boolean(curRep);
+      } else if (!acc.mnn && resolvedMnn) {
+        acc.mnn = resolvedMnn;
+      }
     }
 
     const expQty = Number(row.expense_qty) || 0;
@@ -776,6 +954,11 @@ export function computeOgfPeriodAnalytics(params: {
     if (prevRep) {
       acc.prevExpenseQty += expQty;
       acc.prevExpenseSum += expSum;
+      if (expSum > MONEY_DIFF_EPSILON) {
+        for (const d of expandDateRangeIso(prevRep.date_from, prevRep.date_to)) {
+          acc.prevActiveWeeks.add(getIsoWeekStartAlmaty(d));
+        }
+      }
     }
   }
 
@@ -793,7 +976,232 @@ export function computeOgfPeriodAnalytics(params: {
       ? Math.round((totalDiffSum / prevTotalExpenseSum) * 1000) / 10
       : null;
 
-  // Разделяем на позиции с положительным расходом в периоде (для ABC) и с нулевым расходом (могут участвовать в топ-снижения)
+  // Группируем активные позиции по ключу сравнения (нормализованный МНН или код)
+  interface MnnKeyAccumulator {
+    key: string;
+    accs: ItemAccumulator[];
+    expenseSum: number;
+    prevExpenseSum: number;
+    prevActiveWeeks: Set<string>;
+  }
+
+  const mnnAccMap = new Map<string, MnnKeyAccumulator>();
+  for (const acc of allAccs) {
+    if (
+      acc.expenseSum <= 0 &&
+      acc.expenseQty === 0 &&
+      acc.prevExpenseSum === 0 &&
+      acc.prevExpenseQty === 0
+    ) {
+      continue;
+    }
+    const { mapKey, key } = normalizeOgfComparisonKey(acc.mnn, acc.code);
+    let grp = mnnAccMap.get(mapKey);
+    if (!grp) {
+      grp = {
+        key,
+        accs: [],
+        expenseSum: 0,
+        prevExpenseSum: 0,
+        prevActiveWeeks: new Set<string>(),
+      };
+      mnnAccMap.set(mapKey, grp);
+    }
+    grp.accs.push(acc);
+    grp.expenseSum += acc.expenseSum;
+    grp.prevExpenseSum += acc.prevExpenseSum;
+    for (const ws of acc.prevActiveWeeks) {
+      grp.prevActiveWeeks.add(ws);
+    }
+  }
+
+  const hasPrevData = prevCoveredDates.size > 0;
+  const prevWeeksCount = prevCoveredWeeks.size;
+
+  const buildMnnKeyMeta = (grp: MnnKeyAccumulator) => {
+    const nameStats = new Map<
+      string,
+      { codeCount: number; rowCount: number; sum: number }
+    >();
+    const catStats = new Map<string, number>();
+    const uniqueNames = new Set<string>();
+    const codes: string[] = [];
+
+    for (const acc of grp.accs) {
+      codes.push(acc.code);
+      const cleanName = acc.name.trim() || acc.code;
+      uniqueNames.add(cleanName);
+
+      const ns = nameStats.get(cleanName) ?? { codeCount: 0, rowCount: 0, sum: 0 };
+      ns.codeCount += 1;
+      ns.rowCount += acc.rowOccurrences;
+      ns.sum += acc.expenseSum + acc.prevExpenseSum;
+      nameStats.set(cleanName, ns);
+
+      catStats.set(
+        acc.category,
+        (catStats.get(acc.category) ?? 0) + acc.expenseSum + acc.prevExpenseSum + 1,
+      );
+    }
+
+    const sortedNames = Array.from(nameStats.entries()).sort((a, b) => {
+      if (b[1].codeCount !== a[1].codeCount) {
+        return b[1].codeCount - a[1].codeCount;
+      }
+      if (b[1].rowCount !== a[1].rowCount) {
+        return b[1].rowCount - a[1].rowCount;
+      }
+      if (b[1].sum !== a[1].sum) {
+        return b[1].sum - a[1].sum;
+      }
+      return a[0].localeCompare(b[0], 'ru');
+    });
+
+    const baseName = sortedNames[0]?.[0] ?? grp.key;
+    const formsCount = codes.length;
+    const displayName = formsCount > 1 ? `${baseName} (${formsCount} форм)` : baseName;
+    const topCategory =
+      Array.from(catStats.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ??
+      'Без категории';
+
+    return {
+      baseName,
+      displayName,
+      names: Array.from(uniqueNames).sort((a, b) => a.localeCompare(b, 'ru')),
+      codes: codes.sort((a, b) => a.localeCompare(b, 'ru')),
+      formsCount,
+      category: topCategory,
+    };
+  };
+
+  const allKeyMeta = new Map<MnnKeyAccumulator, ReturnType<typeof buildMnnKeyMeta>>();
+  for (const grp of mnnAccMap.values()) {
+    allKeyMeta.set(grp, buildMnnKeyMeta(grp));
+  }
+
+  const positiveKeyGroups = Array.from(mnnAccMap.values())
+    .filter((g) => g.expenseSum > 0)
+    .sort((a, b) => {
+      if (b.expenseSum !== a.expenseSum) {
+        return b.expenseSum - a.expenseSum;
+      }
+      return (allKeyMeta.get(a)?.displayName ?? a.key).localeCompare(
+        allKeyMeta.get(b)?.displayName ?? b.key,
+        'ru',
+      );
+    });
+
+  const nonPositiveKeyGroups = Array.from(mnnAccMap.values())
+    .filter((g) => g.expenseSum <= 0)
+    .sort((a, b) => {
+      if (b.prevExpenseSum !== a.prevExpenseSum) {
+        return b.prevExpenseSum - a.prevExpenseSum;
+      }
+      return (allKeyMeta.get(a)?.displayName ?? a.key).localeCompare(
+        allKeyMeta.get(b)?.displayName ?? b.key,
+        'ru',
+      );
+    });
+
+  const mnnRows: OgfMoneyKeyRow[] = [];
+  const abcByMapKey = new Map<string, OgfAbcClass>();
+  let runningKeySum = 0;
+
+  for (const grp of positiveKeyGroups) {
+    const meta = allKeyMeta.get(grp)!;
+    const prevCumRatio = totalExpenseSum > 0 ? runningKeySum / totalExpenseSum : 1;
+    runningKeySum += grp.expenseSum;
+    const sharePct =
+      totalExpenseSum > 0 ? (grp.expenseSum / totalExpenseSum) * 100 : 0;
+    const cumulativeRatio =
+      totalExpenseSum > 0 ? runningKeySum / totalExpenseSum : 1;
+    const cumulativeSharePct = cumulativeRatio * 100;
+
+    let abcClass: OgfAbcClass = 'C';
+    if (prevCumRatio === 0 || cumulativeRatio <= 0.8 + ABC_BOUNDARY_EPSILON) {
+      abcClass = 'A';
+    } else if (cumulativeRatio <= 0.95 + ABC_BOUNDARY_EPSILON) {
+      abcClass = 'B';
+    }
+
+    const diffSum = grp.expenseSum - grp.prevExpenseSum;
+    const changePct =
+      grp.prevExpenseSum > 0
+        ? Math.round((diffSum / grp.prevExpenseSum) * 1000) / 10
+        : null;
+
+    const prevActiveWeeksCount = grp.prevActiveWeeks.size;
+    const isOneOffPrevExpense =
+      hasPrevData &&
+      prevWeeksCount >= 2 &&
+      grp.prevExpenseSum > MONEY_DIFF_EPSILON &&
+      prevActiveWeeksCount === 1;
+
+    abcByMapKey.set(
+      normalizeOgfComparisonKey(grp.accs[0]?.mnn, grp.accs[0]?.code ?? grp.key).mapKey,
+      abcClass,
+    );
+
+    mnnRows.push({
+      key: grp.key,
+      baseName: meta.baseName,
+      displayName: meta.displayName,
+      names: meta.names,
+      codes: meta.codes,
+      formsCount: meta.formsCount,
+      category: meta.category,
+      expenseSum: grp.expenseSum,
+      sharePct,
+      cumulativeSharePct,
+      abcClass,
+      prevExpenseSum: grp.prevExpenseSum,
+      diffSum,
+      changePct,
+      prevActiveWeeksCount,
+      isOneOffPrevExpense,
+    });
+  }
+
+  for (const grp of nonPositiveKeyGroups) {
+    const meta = allKeyMeta.get(grp)!;
+    const diffSum = grp.expenseSum - grp.prevExpenseSum;
+    const changePct =
+      grp.prevExpenseSum > 0
+        ? Math.round((diffSum / grp.prevExpenseSum) * 1000) / 10
+        : null;
+    const prevActiveWeeksCount = grp.prevActiveWeeks.size;
+    const isOneOffPrevExpense =
+      hasPrevData &&
+      prevWeeksCount >= 2 &&
+      grp.prevExpenseSum > MONEY_DIFF_EPSILON &&
+      prevActiveWeeksCount === 1;
+
+    abcByMapKey.set(
+      normalizeOgfComparisonKey(grp.accs[0]?.mnn, grp.accs[0]?.code ?? grp.key).mapKey,
+      '—',
+    );
+
+    mnnRows.push({
+      key: grp.key,
+      baseName: meta.baseName,
+      displayName: meta.displayName,
+      names: meta.names,
+      codes: meta.codes,
+      formsCount: meta.formsCount,
+      category: meta.category,
+      expenseSum: grp.expenseSum,
+      sharePct: 0,
+      cumulativeSharePct: positiveKeyGroups.length > 0 ? 100 : 0,
+      abcClass: '—',
+      prevExpenseSum: grp.prevExpenseSum,
+      diffSum,
+      changePct,
+      prevActiveWeeksCount,
+      isOneOffPrevExpense,
+    });
+  }
+
+  // Детализированные строки по кодам (для листов Excel «По позициям», «По неделям», «По дням»)
   const positiveAccs = allAccs
     .filter((a) => a.expenseSum > 0)
     .sort((a, b) => {
@@ -816,23 +1224,13 @@ export function computeOgfPeriodAnalytics(params: {
   let runningSum = 0;
 
   for (const acc of positiveAccs) {
-    const prevCumRatio = totalExpenseSum > 0 ? runningSum / totalExpenseSum : 1;
     runningSum += acc.expenseSum;
     const sharePct =
       totalExpenseSum > 0 ? (acc.expenseSum / totalExpenseSum) * 100 : 0;
-    const cumulativeRatio =
-      totalExpenseSum > 0 ? runningSum / totalExpenseSum : 1;
-    const cumulativeSharePct = cumulativeRatio * 100;
-
-    let abcClass: OgfAbcClass = 'C';
-    if (
-      prevCumRatio === 0 ||
-      cumulativeRatio <= 0.8 + ABC_BOUNDARY_EPSILON
-    ) {
-      abcClass = 'A';
-    } else if (cumulativeRatio <= 0.95 + ABC_BOUNDARY_EPSILON) {
-      abcClass = 'B';
-    }
+    const cumulativeSharePct =
+      (totalExpenseSum > 0 ? runningSum / totalExpenseSum : 1) * 100;
+    const { mapKey } = normalizeOgfComparisonKey(acc.mnn, acc.code);
+    const abcClass = abcByMapKey.get(mapKey) ?? 'C';
 
     const diffSum = acc.expenseSum - acc.prevExpenseSum;
     const changePct =
@@ -883,17 +1281,18 @@ export function computeOgfPeriodAnalytics(params: {
     });
   }
 
-  // ABC сводка по 3 группам (относительно позиций с расходом > 0)
+  // ABC сводка по 3 группам (по ключам МНН/код с расходом > 0)
   const activeItemsCount = positiveAccs.length;
+  const activeKeysCount = positiveKeyGroups.length;
   const abcGroups: Array<'A' | 'B' | 'C'> = ['A', 'B', 'C'];
   const abcSummary: OgfAbcGroupSummary[] = abcGroups.map((group) => {
-    const grpItems = items.filter((i) => i.abcClass === group);
-    const expenseSum = grpItems.reduce((acc, i) => acc + i.expenseSum, 0);
+    const grpRows = mnnRows.filter((k) => k.abcClass === group);
+    const expenseSum = grpRows.reduce((acc, k) => acc + k.expenseSum, 0);
     return {
       group,
-      itemsCount: grpItems.length,
+      itemsCount: grpRows.length,
       itemSharePct:
-        activeItemsCount > 0 ? (grpItems.length / activeItemsCount) * 100 : 0,
+        activeKeysCount > 0 ? (grpRows.length / activeKeysCount) * 100 : 0,
       expenseSum,
       sumSharePct:
         totalExpenseSum > 0 ? (expenseSum / totalExpenseSum) * 100 : 0,
@@ -945,21 +1344,57 @@ export function computeOgfPeriodAnalytics(params: {
       return a.category.localeCompare(b.category, 'ru');
     });
 
-  const topAItems = items.filter((i) => i.abcClass === 'A').slice(0, 10);
+  const topAItems = mnnRows.filter((k) => k.abcClass === 'A').slice(0, 10);
 
-  const hasPrevData = prevCoveredDates.size > 0;
   const topGrowth = hasPrevData
-    ? items
-        .filter((i) => i.diffSum > MONEY_DIFF_EPSILON)
-        .sort((a, b) => b.diffSum - a.diffSum || a.name.localeCompare(b.name, 'ru'))
+    ? mnnRows
+        .filter((k) => k.diffSum > MONEY_DIFF_EPSILON)
+        .sort(
+          (a, b) =>
+            b.diffSum - a.diffSum ||
+            a.displayName.localeCompare(b.displayName, 'ru'),
+        )
         .slice(0, 5)
     : [];
 
+  // Топ снижения: текущий расход > 0, снижение минимум на 20% И падение в деньгах >= ogf_min_sum
   const topDecline = hasPrevData
-    ? items
-        .filter((i) => i.diffSum < -MONEY_DIFF_EPSILON)
-        .sort((a, b) => a.diffSum - b.diffSum || a.name.localeCompare(b.name, 'ru'))
+    ? mnnRows
+        .filter((k) => {
+          if (
+            k.expenseSum <= MONEY_DIFF_EPSILON ||
+            k.prevExpenseSum <= MONEY_DIFF_EPSILON
+          ) {
+            return false;
+          }
+          const absDrop = k.prevExpenseSum - k.expenseSum;
+          const dropRatio = absDrop / k.prevExpenseSum;
+          return (
+            dropRatio >= 0.2 - 1e-9 &&
+            absDrop >= ogfMinSum - MONEY_DIFF_EPSILON
+          );
+        })
+        .sort(
+          (a, b) =>
+            a.diffSum - b.diffSum ||
+            a.displayName.localeCompare(b.displayName, 'ru'),
+        )
         .slice(0, 5)
+    : [];
+
+  // Расход прекратился: в текущем периоде расход = 0, в прошлом периоде > 0
+  const stoppedItems = hasPrevData
+    ? mnnRows
+        .filter(
+          (k) =>
+            k.expenseSum <= MONEY_DIFF_EPSILON &&
+            k.prevExpenseSum > MONEY_DIFF_EPSILON,
+        )
+        .sort(
+          (a, b) =>
+            b.prevExpenseSum - a.prevExpenseSum ||
+            a.displayName.localeCompare(b.displayName, 'ru'),
+        )
     : [];
 
   const weekColumns: OgfPeriodWeekColumn[] = Array.from(weekDaysMap.entries())
@@ -980,6 +1415,9 @@ export function computeOgfPeriodAnalytics(params: {
   );
 
   return {
+    categoryFilter,
+    categoryLabel,
+    ogfMinSum,
     dateFrom,
     dateTo,
     periodDays,
@@ -998,10 +1436,14 @@ export function computeOgfPeriodAnalytics(params: {
     categories,
     abcSummary,
     activeItemsCount,
+    activeKeysCount,
     items,
+    mnnRows,
     topAItems,
     topGrowth,
     topDecline,
+    stoppedItems,
+    stoppedCount: stoppedItems.length,
     weekColumns,
     weeklyMoneyByCode,
     singleDayDates,
@@ -1033,7 +1475,56 @@ function formatSignedPct(value: number | null): string {
 }
 
 /**
- * Создаёт клавиатуру выбора периода для раздела «💰 Деньги и ABC» или «📄 Отчёт Excel».
+ * Преобразует YYYY-MM-DD в компактный токен YYYYMMDD для callback_data.
+ */
+export function toCompactIsoDateToken(isoDate: string): string {
+  return isoDate.replace(/-/g, '');
+}
+
+/**
+ * Разбирает компактный токен YYYYMMDD обратно в YYYY-MM-DD.
+ */
+export function fromCompactIsoDateToken(token: string): string | null {
+  const m = /^(\d{4})(\d{2})(\d{2})$/.exec(token.trim());
+  if (!m) {
+    return null;
+  }
+  return buildValidIsoDate(Number(m[1]), Number(m[2]), Number(m[3]));
+}
+
+/**
+ * Создаёт стартовую клавиатуру выбора категории для раздела «💰 Деньги и ABC».
+ */
+export function buildOgfMoneyCategoryPickerKeyboard(): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('💊 Лекарства', 'ogfm:c:drugs')
+    .text('🩹 ИМН', 'ogfm:c:imn')
+    .row()
+    .text('🧴 Дезсредства', 'ogfm:c:dis')
+    .text('📦 Всё', 'ogfm:c:all')
+    .row()
+    .text('⬅️ Меню ОГФ', 'ogf:menu:home');
+}
+
+/**
+ * Стартовый экран выбора категории для «💰 Деньги и ABC».
+ */
+export function formatOgfMoneyCategoryPickerView(): {
+  text: string;
+  replyMarkup: InlineKeyboard;
+} {
+  return {
+    text: [
+      '💰 <b>Деньги и ABC-анализ ОГФ</b>',
+      'Выберите категорию для анализа (все суммы <b>в учётных ценах</b>):',
+      '• Для <b>Лекарств</b> по умолчанию открывается 4 недели, для <b>ИМН</b> и <b>Дезсредств</b> — 8 недель.',
+    ].join('\n'),
+    replyMarkup: buildOgfMoneyCategoryPickerKeyboard(),
+  };
+}
+
+/**
+ * Создаёт клавиатуру выбора периода (используется для «📄 Отчёт Excel» и совместимости пресетов).
  */
 export function buildOgfPeriodPickerKeyboard(
   prefix: 'ogfm' | 'ogfe',
@@ -1049,19 +1540,63 @@ export function buildOgfPeriodPickerKeyboard(
 }
 
 /**
- * Стартовый экран выбора периода для «💰 Деньги и ABC».
+ * Создаёт клавиатуру для экранов «Главное» и «Подробно» раздела «💰 Деньги и ABC».
+ */
+export function buildOgfMoneyViewKeyboard(opts: {
+  viewMode: OgfMoneyViewMode;
+  categoryFilter: OgfDynamicsCategoryFilter;
+  activePreset: OgfPeriodPreset | null;
+  dateFrom: string;
+  dateTo: string;
+}): InlineKeyboard {
+  const modeCode = opts.viewMode === 'main' ? 'm' : 'd';
+  const toggleTargetCode = opts.viewMode === 'main' ? 'd' : 'm';
+  const periodToken =
+    opts.activePreset ??
+    `${toCompactIsoDateToken(opts.dateFrom)}:${toCompactIsoDateToken(opts.dateTo)}`;
+
+  const keyboard = new InlineKeyboard();
+  if (opts.viewMode === 'main') {
+    keyboard.text(
+      '📋 Подробно',
+      `ogfm:m:${toggleTargetCode}:${opts.categoryFilter}:${periodToken}`,
+    );
+  } else {
+    keyboard.text(
+      '📌 Главное',
+      `ogfm:m:${toggleTargetCode}:${opts.categoryFilter}:${periodToken}`,
+    );
+  }
+  keyboard.row();
+
+  const presets: OgfPeriodPreset[] = ['1w', '4w', '8w'];
+  for (const preset of presets) {
+    const baseLabel = OGF_PERIOD_SHORT_LABELS[preset];
+    const label = opts.activePreset === preset ? `✓ ${baseLabel}` : baseLabel;
+    keyboard.text(
+      label,
+      `ogfm:m:${modeCode}:${opts.categoryFilter}:${preset}`,
+    );
+  }
+
+  keyboard
+    .row()
+    .text('📅 Свой период', `ogfm:p:${opts.categoryFilter}:custom`)
+    .text('🏷 Категория', 'ogf:menu:money')
+    .row()
+    .text('⬅️ Меню ОГФ', 'ogf:menu:home');
+
+  return keyboard;
+}
+
+/**
+ * Стартовый экран выбора периода для «💰 Деньги и ABC» (совместимость).
  */
 export function formatOgfMoneyPeriodPickerView(): {
   text: string;
   replyMarkup: InlineKeyboard;
 } {
-  return {
-    text: [
-      '💰 <b>Деньги и ABC-анализ ОГФ</b>',
-      'Выберите период анализа (все суммы <b>в учётных ценах</b>):',
-    ].join('\n'),
-    replyMarkup: buildOgfPeriodPickerKeyboard('ogfm'),
-  };
+  return formatOgfMoneyCategoryPickerView();
 }
 
 /**
@@ -1074,26 +1609,145 @@ export function formatOgfExcelPeriodPickerView(): {
   return {
     text: [
       '📄 <b>Отчёт Excel ОГФ</b>',
-      'Выберите период для формирования 6-листового .xlsx отчёта (суммы <b>в учётных ценах</b>):',
+      'Выберите период для формирования 7-листового .xlsx отчёта (суммы <b>в учётных ценах</b>):',
     ].join('\n'),
     replyMarkup: buildOgfPeriodPickerKeyboard('ogfe'),
   };
 }
 
 /**
- * Форматирует отчёт «💰 Деньги и ABC» под ограничение 4096 символов Telegram.
+ * Короткая выжимка «Главное» для раздела «💰 Деньги и ABC»
+ * (строго не более 12 строк, названия позиций не длиннее 40 символов).
  */
-export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
+export function formatOgfMoneyMainView(
+  analytics: OgfPeriodAnalytics,
+  anomaliesCount: number,
+  options?: {
+    activePreset?: OgfPeriodPreset | null;
+  },
+): {
   text: string;
   replyMarkup: InlineKeyboard;
 } {
-  const keyboard = buildOgfPeriodPickerKeyboard('ogfm');
+  const keyboard = buildOgfMoneyViewKeyboard({
+    viewMode: 'main',
+    categoryFilter: analytics.categoryFilter,
+    activePreset: options?.activePreset ?? null,
+    dateFrom: analytics.dateFrom,
+    dateTo: analytics.dateTo,
+  });
+
+  const periodLabel = `${formatIsoDateRu(analytics.dateFrom)}–${formatIsoDateRu(analytics.dateTo)}`;
+  const covNote = analytics.isIncomplete
+    ? ` · ${analytics.coveredDays}/${analytics.periodDays} дн.`
+    : '';
+  const headerLine = `💰 <b>Деньги и ABC · ${escapeTelegramHtml(analytics.categoryLabel)}</b> · ${periodLabel}${covNote}`;
+
+  if (analytics.coveredDays === 0) {
+    return {
+      text: [
+        headerLine,
+        'За выбранный период нет отчётов, полностью попадающих в эти даты (в учётных ценах).',
+        `🚨 Аномалий: <b>${Math.max(0, Math.trunc(anomaliesCount))}</b>`,
+      ].join('\n'),
+      replyMarkup: keyboard,
+    };
+  }
+
+  const changeStr =
+    analytics.prevCoveredDays === 0
+      ? 'нет базы'
+      : formatSignedPct(analytics.totalChangePct);
+  const totalLine = `Расход за период: <b>${formatOgfMoney(analytics.totalExpenseSum)}</b> (в учётных ценах), изменение к прошлому периоду: <b>${changeStr}</b>`;
+
+  const grpA = analytics.abcSummary.find((g) => g.group === 'A');
+  const grpACount = grpA?.itemsCount ?? 0;
+  const grpAShare = grpA ? formatPct(grpA.sumSharePct) : '0';
+  const loadLine =
+    grpACount > 0
+      ? `Основная нагрузка: <b>${grpACount}</b> позиций (группа A) дают <b>${grpAShare}%</b> расхода`
+      : 'Основная нагрузка: группа A не сформирована (нет расхода)';
+
+  const lines: string[] = [headerLine, totalLine, loadLine];
+
+  const growthTop3 = analytics.topGrowth.slice(0, 3);
+  if (analytics.prevCoveredDays === 0) {
+    lines.push('📈 <b>Растёт:</b> нет данных за прошлый период');
+  } else if (growthTop3.length === 0) {
+    lines.push('📈 <b>Растёт:</b> нет');
+  } else {
+    lines.push('📈 <b>Растёт:</b>');
+    for (const item of growthTop3) {
+      const label = escapeTelegramHtml(
+        formatOgfKeyDisplayLabel(item, MAIN_VIEW_MAX_NAME_LEN),
+      );
+      const pct =
+        item.changePct !== null ? `, ${formatSignedPct(item.changePct)}` : ', с 0';
+      lines.push(`• ${label} (+${formatOgfMoney(item.diffSum)}${pct})`);
+    }
+  }
+
+  const declineTop3 = analytics.topDecline.slice(0, 3);
+  if (analytics.prevCoveredDays === 0) {
+    lines.push('📉 <b>Падает:</b> нет данных за прошлый период');
+  } else if (declineTop3.length === 0) {
+    lines.push('📉 <b>Падает:</b> нет');
+  } else {
+    lines.push('📉 <b>Падает:</b>');
+    for (const item of declineTop3) {
+      const label = escapeTelegramHtml(
+        formatOgfKeyDisplayLabel(item, MAIN_VIEW_MAX_NAME_LEN),
+      );
+      const pct =
+        item.changePct !== null ? `, ${formatSignedPct(item.changePct)}` : '';
+      const oneOff = item.isOneOffPrevExpense ? ' · разовый расход' : '';
+      lines.push(
+        `• ${label} (−${formatOgfMoney(Math.abs(item.diffSum))}${pct}${oneOff})`,
+      );
+    }
+  }
+
+  const safeAnomalies = Math.max(0, Math.trunc(anomaliesCount));
+  lines.push(
+    `⏸ Расход прекратился: <b>${analytics.stoppedCount}</b> позиций · 🚨 Аномалий: <b>${safeAnomalies}</b>`,
+  );
+
+  // Страховка жёсткого лимита <= 12 строк
+  return {
+    text: lines.slice(0, MAIN_VIEW_MAX_LINES).join('\n'),
+    replyMarkup: keyboard,
+  };
+}
+
+/**
+ * Форматирует развёрнутый отчёт «💰 Деньги и ABC» («Подробно») под ограничение 4096 символов Telegram.
+ */
+export function formatOgfMoneyReportView(
+  analytics: OgfPeriodAnalytics,
+  options?: {
+    activePreset?: OgfPeriodPreset | null;
+  },
+): {
+  text: string;
+  replyMarkup: InlineKeyboard;
+} {
+  const keyboard = buildOgfMoneyViewKeyboard({
+    viewMode: 'detail',
+    categoryFilter: analytics.categoryFilter,
+    activePreset: options?.activePreset ?? null,
+    dateFrom: analytics.dateFrom,
+    dateTo: analytics.dateTo,
+  });
   const periodLabel = `${formatIsoDateRu(analytics.dateFrom)}–${formatIsoDateRu(analytics.dateTo)}`;
   const prevPeriodLabel = `${formatIsoDateRu(analytics.prevFrom)}–${formatIsoDateRu(analytics.prevTo)}`;
 
-  const renderMessage = (nameMaxLen: number, topALimit: number, moversLimit: number): string => {
+  const renderMessage = (
+    nameMaxLen: number,
+    topALimit: number,
+    moversLimit: number,
+  ): string => {
     const lines: string[] = [
-      `💰 <b>Деньги и ABC (ОГФ)</b> · ${periodLabel} (${analytics.periodDays} дн.)`,
+      `💰 <b>Деньги и ABC (ОГФ)</b> · <b>${escapeTelegramHtml(analytics.categoryLabel)}</b> · ${periodLabel} (${analytics.periodDays} дн.)`,
     ];
 
     if (analytics.isIncomplete) {
@@ -1138,7 +1792,7 @@ export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
       );
     }
 
-    if (analytics.categories.length > 0) {
+    if (analytics.categoryFilter === 'all' && analytics.categories.length > 0) {
       lines.push('', '<b>По категориям (в учётных ценах):</b>');
       for (const cat of analytics.categories) {
         if (cat.expenseSum <= 0) {
@@ -1150,7 +1804,7 @@ export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
       }
     }
 
-    lines.push('', '<b>ABC-анализ по расходу (в учётных ценах):</b>');
+    lines.push('', '<b>ABC-анализ по МНН/коду (в учётных ценах):</b>');
     for (const grp of analytics.abcSummary) {
       const boundNote =
         grp.group === 'A'
@@ -1168,7 +1822,7 @@ export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
       lines.push('', `<b>Топ-${shownTopA.length} группы A (в учётных ценах):</b>`);
       shownTopA.forEach((item, idx) => {
         lines.push(
-          `${idx + 1}. ${escapeTelegramHtml(truncateLabel(item.name, nameMaxLen))} — <b>${formatOgfMoney(item.expenseSum)}</b> (${formatPct(item.sharePct)}%, накопл. ${formatPct(item.cumulativeSharePct)}%)`,
+          `${idx + 1}. ${escapeTelegramHtml(formatOgfKeyDisplayLabel(item, nameMaxLen))} — <b>${formatOgfMoney(item.expenseSum)}</b> (${formatPct(item.sharePct)}%, накопл. ${formatPct(item.cumulativeSharePct)}%)`,
         );
       });
     }
@@ -1183,7 +1837,7 @@ export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
               ? `, ${formatSignedPct(item.changePct)}`
               : ', с 0';
           lines.push(
-            `${idx + 1}. ${escapeTelegramHtml(truncateLabel(item.name, nameMaxLen))} — <b>+${formatOgfMoney(item.diffSum)}</b> (${formatOgfMoney(item.prevExpenseSum)} → ${formatOgfMoney(item.expenseSum)}${pctPart})`,
+            `${idx + 1}. ${escapeTelegramHtml(formatOgfKeyDisplayLabel(item, nameMaxLen))} — <b>+${formatOgfMoney(item.diffSum)}</b> (${formatOgfMoney(item.prevExpenseSum)} → ${formatOgfMoney(item.expenseSum)}${pctPart})`,
           );
         });
       }
@@ -1194,8 +1848,23 @@ export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
         declineSlice.forEach((item, idx) => {
           const pctPart =
             item.changePct !== null ? `, ${formatSignedPct(item.changePct)}` : '';
+          const oneOffNote = item.isOneOffPrevExpense ? ' · <i>разовый расход</i>' : '';
           lines.push(
-            `${idx + 1}. ${escapeTelegramHtml(truncateLabel(item.name, nameMaxLen))} — <b>−${formatOgfMoney(Math.abs(item.diffSum))}</b> (${formatOgfMoney(item.prevExpenseSum)} → ${formatOgfMoney(item.expenseSum)}${pctPart})`,
+            `${idx + 1}. ${escapeTelegramHtml(formatOgfKeyDisplayLabel(item, nameMaxLen))} — <b>−${formatOgfMoney(Math.abs(item.diffSum))}</b> (${formatOgfMoney(item.prevExpenseSum)} → ${formatOgfMoney(item.expenseSum)}${pctPart})${oneOffNote}`,
+          );
+        });
+      }
+
+      const stoppedSlice = analytics.stoppedItems.slice(0, Math.min(5, moversLimit));
+      if (stoppedSlice.length > 0) {
+        lines.push(
+          '',
+          `⏸ <b>Расход прекратился</b> (всего: ${analytics.stoppedCount}) — <i>возможно, разовая закупка, см. 8 недель</i>:`,
+        );
+        stoppedSlice.forEach((item, idx) => {
+          const oneOffNote = item.isOneOffPrevExpense ? ' · <i>разовый расход</i>' : '';
+          lines.push(
+            `${idx + 1}. ${escapeTelegramHtml(formatOgfKeyDisplayLabel(item, nameMaxLen))} — было <b>${formatOgfMoney(item.prevExpenseSum)}</b> → 0 (в учётных ценах)${oneOffNote}`,
           );
         });
       }
@@ -1213,7 +1882,10 @@ export function formatOgfMoneyReportView(analytics: OgfPeriodAnalytics): {
     nameMax = Math.max(18, nameMax - 6);
     text = renderMessage(nameMax, topALimit, moversLimit);
   }
-  while (text.length > MAX_TELEGRAM_MESSAGE_LEN && (topALimit > 5 || moversLimit > 3)) {
+  while (
+    text.length > MAX_TELEGRAM_MESSAGE_LEN &&
+    (topALimit > 5 || moversLimit > 3)
+  ) {
     if (topALimit > 5) topALimit -= 1;
     if (moversLimit > 3) moversLimit -= 1;
     text = renderMessage(nameMax, topALimit, moversLimit);

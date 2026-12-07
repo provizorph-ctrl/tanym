@@ -142,6 +142,10 @@ export type UserSearchMode =
   | 'ogf'
   | 'ogf_stats'
   | 'ogf_money_period'
+  | 'ogf_money_period:all'
+  | 'ogf_money_period:drugs'
+  | 'ogf_money_period:imn'
+  | 'ogf_money_period:dis'
   | 'ogf_excel_period';
 
 /**
@@ -167,6 +171,19 @@ export interface SaveOgfReportResult {
   replaced: boolean;
   items_count: number;
   overlapped_periods: string;
+  uncategorized_count?: number;
+}
+
+/**
+ * Позиция каталога номенклатуры ОГФ из таблицы ogf_items.
+ */
+export interface OgfCatalogItem {
+  code: string;
+  name: string;
+  unit: string;
+  category: string | null;
+  mnn: string | null;
+  updated_at: string;
 }
 
 /**
@@ -712,14 +729,17 @@ export async function getUserState(
 
   const row = data as Record<string, unknown>;
   let searchMode: UserSearchMode = 'main';
-  if (row.search_mode === 'ogf') {
-    searchMode = 'ogf';
-  } else if (row.search_mode === 'ogf_stats') {
-    searchMode = 'ogf_stats';
-  } else if (row.search_mode === 'ogf_money_period') {
-    searchMode = 'ogf_money_period';
-  } else if (row.search_mode === 'ogf_excel_period') {
-    searchMode = 'ogf_excel_period';
+  if (
+    row.search_mode === 'ogf' ||
+    row.search_mode === 'ogf_stats' ||
+    row.search_mode === 'ogf_money_period' ||
+    row.search_mode === 'ogf_money_period:all' ||
+    row.search_mode === 'ogf_money_period:drugs' ||
+    row.search_mode === 'ogf_money_period:imn' ||
+    row.search_mode === 'ogf_money_period:dis' ||
+    row.search_mode === 'ogf_excel_period'
+  ) {
+    searchMode = row.search_mode;
   }
 
   return {
@@ -1560,12 +1580,40 @@ export async function getOgfStatsItemMeta(
     (r) => Number(r.report_id) === globalLatest.id,
   );
 
+  let resolvedCategory = latestForItem.category
+    ? String(latestForItem.category)
+    : null;
+  let resolvedMnn = latestForItem.mnn ? String(latestForItem.mnn) : null;
+
+  // Подстраховка категории и МНН из каталога ogf_items, если в строках ведомости они пусты
+  if (!resolvedCategory || !resolvedMnn) {
+    const { data: itemCatalogRow, error: itemCatalogErr } = await db
+      .from('ogf_items')
+      .select('category, mnn')
+      .eq('code', code)
+      .maybeSingle();
+
+    if (itemCatalogErr) {
+      throw formatDbError('Ошибка чтения ogf_items для карточки статистики', itemCatalogErr);
+    }
+
+    if (itemCatalogRow) {
+      const catRec = itemCatalogRow as Record<string, unknown>;
+      if (!resolvedCategory && catRec.category) {
+        resolvedCategory = String(catRec.category);
+      }
+      if (!resolvedMnn && catRec.mnn) {
+        resolvedMnn = String(catRec.mnn);
+      }
+    }
+  }
+
   return {
     code: String(latestForItem.code ?? ''),
     name: String(latestForItem.name ?? ''),
     unit: String(latestForItem.unit ?? ''),
-    category: latestForItem.category ? String(latestForItem.category) : null,
-    mnn: latestForItem.mnn ? String(latestForItem.mnn) : null,
+    category: resolvedCategory,
+    mnn: resolvedMnn,
     closing_qty: rowInGlobalLatest ? Number(rowInGlobalLatest.closing_qty) || 0 : 0,
     latest_date_to: globalLatest.date_to,
   };
@@ -1925,6 +1973,40 @@ export async function getOgfReportSummaryData(
       break;
     }
     offset += batchSize;
+  }
+
+  // Для позиций без категории в строках ведомости добираем категорию из каталога ogf_items
+  const missingCategoryCodes = Array.from(
+    new Set(rows.filter((r) => !r.category).map((r) => r.code)),
+  );
+  if (missingCategoryCodes.length > 0) {
+    const catalogCategories = new Map<string, string>();
+    const codeChunkSize = 200;
+    for (let i = 0; i < missingCategoryCodes.length; i += codeChunkSize) {
+      const chunk = missingCategoryCodes.slice(i, i + codeChunkSize);
+      const { data: catData, error: catErr } = await db
+        .from('ogf_items')
+        .select('code, category')
+        .in('code', chunk);
+      if (catErr) {
+        throw formatDbError('Ошибка чтения категорий из ogf_items для сводки', catErr);
+      }
+      for (const rec of (catData ?? []) as Array<Record<string, unknown>>) {
+        const c = String(rec.code ?? '');
+        const cat = rec.category ? String(rec.category).trim() : '';
+        if (c && cat) {
+          catalogCategories.set(c, cat);
+        }
+      }
+    }
+    for (const row of rows) {
+      if (!row.category) {
+        const fallbackCat = catalogCategories.get(row.code);
+        if (fallbackCat) {
+          row.category = fallbackCat;
+        }
+      }
+    }
   }
 
   return { report, rows, maxDateTo };
@@ -2367,6 +2449,55 @@ export async function getOgfLedgerByReportIds(
 
   return rows;
 }
+
+/**
+ * Загружает весь каталог номенклатуры ОГФ из таблицы ogf_items (код, название, ед.изм., категория, МНН).
+ */
+export async function listOgfItems(
+  db: SupabaseClient = getDb(),
+): Promise<OgfCatalogItem[]> {
+  const batchSize = 1000;
+  const items: OgfCatalogItem[] = [];
+  const seenCodes = new Set<string>();
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('ogf_items')
+      .select('code, name, unit, category, mnn, updated_at')
+      .order('code', { ascending: true })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения каталога номенклатуры ogf_items', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      const code = String(row.code ?? '').trim();
+      if (!code || seenCodes.has(code)) {
+        continue;
+      }
+      seenCodes.add(code);
+      items.push({
+        code,
+        name: String(row.name ?? ''),
+        unit: String(row.unit ?? ''),
+        category: row.category ? String(row.category) : null,
+        mnn: row.mnn ? String(row.mnn) : null,
+        updated_at: String(row.updated_at ?? ''),
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return items;
+}
+
 
 
 

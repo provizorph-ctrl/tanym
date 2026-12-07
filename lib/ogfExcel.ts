@@ -283,13 +283,14 @@ function addDataBarFormatting(
 }
 
 /**
- * Генерирует 6-листовой аналитический Excel-отчёт ОГФ (.xlsx) для руководства:
+ * Генерирует 7-листовой аналитический Excel-отчёт ОГФ (.xlsx) для руководства:
  * 1) «Сводка»
  * 2) «По позициям»
- * 3) «По неделям»
- * 4) «По дням» (строго однодневные отчёты)
- * 5) «Аномалии»
- * 6) «Примечания»
+ * 3) «По МНН»
+ * 4) «По неделям»
+ * 5) «По дням» (строго однодневные отчёты)
+ * 6) «Аномалии»
+ * 7) «Примечания»
  */
 export async function buildOgfAnalyticsExcelBuffer(params: {
   analytics: OgfPeriodAnalytics;
@@ -441,10 +442,10 @@ export async function buildOgfAnalyticsExcelBuffer(params: {
   pushSummaryRow(['', '', '', '']);
   pushSummaryRow(
     [
-      'ABC-анализ по расходу (в учётных ценах)',
+      'ABC-анализ по ключу МНН/код (в учётных ценах)',
       'Расход (в учётных ценах)',
       'Доля в сумме (%)',
-      'Позиций в группе',
+      'Ключей МНН/код в группе',
     ],
     { bold: true },
   );
@@ -460,7 +461,7 @@ export async function buildOgfAnalyticsExcelBuffer(params: {
         `Группа ${grp.group} (${ruleDesc})`,
         roundNumber(grp.expenseSum, 2),
         roundNumber(grp.sumSharePct / 100, 4),
-        `${grp.itemsCount} поз. (${roundNumber(grp.itemSharePct, 1)}% от позиций с расходом)`,
+        `${grp.itemsCount} шт. (${roundNumber(grp.itemSharePct, 1)}% от ключей с расходом)`,
       ],
       { valFmt: MONEY_NUM_FMT, pctFmt: PCT_NUM_FMT },
     );
@@ -551,7 +552,82 @@ export async function buildOgfAnalyticsExcelBuffer(params: {
   applyAutoColumnWidths(wsItems, itemsRaw, itemsHeaders, 55);
 
   // =========================================================================
-  // Лист 3: «По неделям» (позиции по строкам, недели пн–вс по колонкам, в учётных ценах)
+  // Лист 3: «По МНН» (группировка по нормализованному МНН или коду при пустом МНН)
+  // =========================================================================
+  const wsMnn = workbook.addWorksheet('По МНН', {
+    views: [{ state: 'frozen', ySplit: 1 }],
+  });
+  const mnnHeaders = [
+    'Ключ (МНН / код)',
+    'Названия',
+    'Число форм',
+    'Расход (в учётных ценах)',
+    'Доля (%)',
+    'Класс ABC',
+    'Расход прошлого периода (в учётных ценах)',
+    'Изменение (в учётных ценах)',
+    'Изменение (%)',
+  ];
+  const mnnHeaderRow = wsMnn.addRow(mnnHeaders);
+  mnnHeaderRow.font = { bold: true };
+  const mnnRaw: Array<Array<string | number | null>> = [];
+
+  for (const mnnRow of analytics.mnnRows) {
+    const rowVals: Array<string | number | null> = [
+      mnnRow.key,
+      mnnRow.names.join('; '),
+      mnnRow.formsCount,
+      roundNumber(mnnRow.expenseSum, 2),
+      roundNumber(mnnRow.sharePct / 100, 4),
+      mnnRow.abcClass,
+      roundNumber(mnnRow.prevExpenseSum, 2),
+      roundNumber(mnnRow.diffSum, 2),
+      mnnRow.changePct !== null ? roundNumber(mnnRow.changePct / 100, 4) : null,
+    ];
+    const row = wsMnn.addRow(rowVals);
+    row.getCell(3).numFmt = INT_NUM_FMT;
+    row.getCell(4).numFmt = MONEY_NUM_FMT;
+    row.getCell(5).numFmt = PCT_NUM_FMT;
+    row.getCell(7).numFmt = MONEY_NUM_FMT;
+    row.getCell(8).numFmt = MONEY_NUM_FMT;
+    row.getCell(9).numFmt = PCT_NUM_FMT;
+    mnnRaw.push(rowVals);
+  }
+
+  const mnnDataEndRow = 1 + analytics.mnnRows.length;
+  if (analytics.mnnRows.length > 0) {
+    const totalForms = analytics.mnnRows.reduce((s, r) => s + r.formsCount, 0);
+    const totalMnnRowVals: Array<string | number | null> = [
+      'ИТОГО (в учётных ценах)',
+      '',
+      totalForms,
+      roundNumber(analytics.totalExpenseSum, 2),
+      1,
+      '',
+      roundNumber(analytics.prevTotalExpenseSum, 2),
+      roundNumber(analytics.totalDiffSum, 2),
+      analytics.totalChangePct !== null
+        ? roundNumber(analytics.totalChangePct / 100, 4)
+        : null,
+    ];
+    const totalMnnRow = wsMnn.addRow(totalMnnRowVals);
+    totalMnnRow.font = { bold: true };
+    totalMnnRow.getCell(3).numFmt = INT_NUM_FMT;
+    totalMnnRow.getCell(4).numFmt = MONEY_NUM_FMT;
+    totalMnnRow.getCell(5).numFmt = PCT_NUM_FMT;
+    totalMnnRow.getCell(7).numFmt = MONEY_NUM_FMT;
+    totalMnnRow.getCell(8).numFmt = MONEY_NUM_FMT;
+    totalMnnRow.getCell(9).numFmt = PCT_NUM_FMT;
+    mnnRaw.push(totalMnnRowVals);
+
+    addDataBarFormatting(wsMnn, 4, 2, mnnDataEndRow, 1);
+    addDataBarFormatting(wsMnn, 9, 2, mnnDataEndRow, 2);
+  }
+
+  applyAutoColumnWidths(wsMnn, mnnRaw, mnnHeaders, 60);
+
+  // =========================================================================
+  // Лист 4: «По неделям» (позиции по строкам, недели пн–вс по колонкам, в учётных ценах)
   // =========================================================================
   const wsWeeks = workbook.addWorksheet('По неделям', {
     views: [{ state: 'frozen', ySplit: 1 }],
@@ -872,7 +948,7 @@ export async function buildOgfAnalyticsExcelBuffer(params: {
   pushNoteRow('Период сравнения', `${prevPeriodRu} (${analytics.periodDays} дн., непосредственно предшествует выбранному). Покрытие: ${analytics.prevCoveredDays} дн. из ${analytics.periodDays}.`);
   pushNoteRow('Недели (пн–вс)', 'Неделя считается с понедельника по воскресенье по часовому поясу Asia/Almaty. Отчёты, пересекающие границу недели, исключены из недельного расчёта.');
   pushNoteRow('Лист «По дням»', 'Включает строго однодневные отчёты (date_from = date_to), попавшие в выбранный период.');
-  pushNoteRow('Методика ABC-анализа', 'Ранжирование по убыванию расхода в деньгах (в учётных ценах): A — до 80% накопленной суммы, B — от 80% до 95%, C — свыше 95%.');
+  pushNoteRow('Методика ABC-анализа', 'Группировка по нормализованному МНН (если МНН пусто — по коду) и ранжирование по убыванию расхода в учётных ценах: A — до 80% накопленной суммы, B — от 80% до 95%, C — свыше 95%.');
   pushNoteRow('Запрет смешивания единиц', 'Натуральные количества с разными единицами измерения не суммируются; межпозиционные сравнения и итоги ведутся в учётных ценах.');
   pushNoteRow('Всего отчётов в базе ОГФ', String(allReports.length));
   pushNoteRow('', '');
