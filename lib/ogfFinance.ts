@@ -24,6 +24,25 @@ const MAIN_VIEW_MAX_LINES = 12;
 export type OgfDynamicsCategoryFilter = 'all' | 'drugs' | 'imn' | 'dis';
 
 /**
+ * Канонические названия категорий ОГФ, возвращаемые единой функцией normalizeCategory.
+ */
+export type OgfCanonicalCategory =
+  | 'Лекарства'
+  | 'ИМН'
+  | 'Дезсредства'
+  | 'Прочее';
+
+/**
+ * Сводка по категории «Прочее» (для показа отдельной строкой при заметном весе).
+ */
+export interface OgfOtherCategoryStats {
+  itemsCount: number;
+  expenseSum: number;
+  sharePct: number;
+  isNoticeable: boolean;
+}
+
+/**
  * Допустимые быстрые пресеты периода для разделов «💰 Деньги и ABC» и «📄 Отчёт Excel».
  */
 export type OgfPeriodPreset = '1w' | '4w' | '8w';
@@ -258,6 +277,7 @@ export interface OgfPeriodAnalytics {
   totalDiffSum: number;
   totalChangePct: number | null;
   categories: OgfMoneyCategoryRow[];
+  otherCategoryStats: OgfOtherCategoryStats;
   abcSummary: OgfAbcGroupSummary[];
   activeItemsCount: number;
   activeKeysCount: number;
@@ -427,7 +447,45 @@ export function resolvePresetPeriodRange(params: {
 }
 
 /**
- * Проверяет принадлежность категории из ogf_ledger.category выбранному фильтру динамики.
+ * Единая функция нормализации категории ОГФ (зеркало SQL-функции public.normalize_category).
+ * Приводит к нижнему регистру, заменяет ё на е, убирает скобки и сопоставляет:
+ * - содержит «лекар» или «лексредств» -> «Лекарства»
+ * - равно «имн», отдельное слово «имн» или содержит «изделия мед» -> «ИМН»
+ * - содержит «дез» -> «Дезсредства»
+ * - иначе -> «Прочее»
+ */
+export function normalizeCategory(
+  category: string | null | undefined,
+): OgfCanonicalCategory {
+  const clean = (category ?? '')
+    .replace(/[\u00A0\u202F]/g, ' ')
+    .replace(/[()]/g, ' ')
+    .replace(/ё/gi, 'е')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!clean) {
+    return 'Прочее';
+  }
+  if (clean.includes('лекар') || clean.includes('лексредств')) {
+    return 'Лекарства';
+  }
+  if (
+    clean === 'имн' ||
+    /(?:^|[^а-яa-z0-9])имн(?:$|[^а-яa-z0-9])/i.test(clean) ||
+    clean.includes('изделия мед')
+  ) {
+    return 'ИМН';
+  }
+  if (clean.includes('дез')) {
+    return 'Дезсредства';
+  }
+  return 'Прочее';
+}
+
+/**
+ * Проверяет принадлежность категории выбранному фильтру динамики/денег через единую normalizeCategory.
  */
 export function matchesOgfDynamicsCategory(
   category: string | null | undefined,
@@ -436,35 +494,14 @@ export function matchesOgfDynamicsCategory(
   if (filter === 'all') {
     return true;
   }
-  const clean = (category ?? '').trim().toLowerCase().replace(/ё/g, 'е');
-  if (!clean) {
-    return false;
-  }
-
+  const normalized = normalizeCategory(category);
   switch (filter) {
     case 'drugs':
-      return (
-        clean === 'лекарства' ||
-        clean.includes('лекарств') ||
-        clean.includes('лексред') ||
-        clean.includes('медикамент')
-      );
+      return normalized === 'Лекарства';
     case 'imn':
-      return (
-        clean === 'имн' ||
-        /(?:^|[^а-яa-z0-9])имн(?:$|[^а-яa-z0-9])/i.test(clean) ||
-        clean.includes('изделия мед') ||
-        clean.includes('медицинские издел') ||
-        clean.includes('изделия медицинского')
-      );
+      return normalized === 'ИМН';
     case 'dis':
-      return (
-        clean === 'дезсредства' ||
-        clean.includes('дезсред') ||
-        clean.includes('дезинф') ||
-        clean.includes('дез.средств') ||
-        clean.includes('дез. средств')
-      );
+      return normalized === 'Дезсредства';
   }
 }
 
@@ -883,7 +920,7 @@ export function computeOgfPeriodAnalytics(params: {
 
     const rep = (curRep ?? prevRep)!;
     const sortKey = `${rep.date_to}|${rep.date_from}|${String(rep.id).padStart(10, '0')}`;
-    const cleanCat = rawResolvedCategory || 'Без категории';
+    const cleanCat = normalizeCategory(rawResolvedCategory);
     const resolvedMnn = row.mnn?.trim() || catalogMeta?.mnn || null;
 
     let acc = itemsMap.get(row.code);
@@ -914,7 +951,7 @@ export function computeOgfPeriodAnalytics(params: {
         if (resolvedMnn) {
           acc.mnn = resolvedMnn;
         }
-        if (rawResolvedCategory || acc.category === 'Без категории') {
+        if (rawResolvedCategory || acc.category === 'Прочее') {
           acc.category = cleanCat;
         }
         acc.unit = row.unit;
@@ -1062,7 +1099,7 @@ export function computeOgfPeriodAnalytics(params: {
     const displayName = formsCount > 1 ? `${baseName} (${formsCount} форм)` : baseName;
     const topCategory =
       Array.from(catStats.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ??
-      'Без категории';
+      'Прочее';
 
     return {
       baseName,
@@ -1344,6 +1381,22 @@ export function computeOgfPeriodAnalytics(params: {
       return a.category.localeCompare(b.category, 'ru');
     });
 
+  const otherRow = categories.find((c) => c.category === 'Прочее');
+  const otherItemsCount = otherRow?.itemsCount ?? 0;
+  const otherExpenseSum = otherRow?.expenseSum ?? 0;
+  const otherSharePct = otherRow?.sharePct ?? 0;
+  const otherCategoryStats: OgfOtherCategoryStats = {
+    itemsCount: otherItemsCount,
+    expenseSum: otherExpenseSum,
+    sharePct: otherSharePct,
+    isNoticeable:
+      categoryFilter === 'all' &&
+      otherItemsCount > 0 &&
+      otherExpenseSum > MONEY_DIFF_EPSILON &&
+      (otherSharePct >= 5 ||
+        (otherExpenseSum >= ogfMinSum && otherSharePct >= 1)),
+  };
+
   const topAItems = mnnRows.filter((k) => k.abcClass === 'A').slice(0, 10);
 
   const topGrowth = hasPrevData
@@ -1434,6 +1487,7 @@ export function computeOgfPeriodAnalytics(params: {
     totalDiffSum,
     totalChangePct,
     categories,
+    otherCategoryStats,
     abcSummary,
     activeItemsCount,
     activeKeysCount,
@@ -1670,14 +1724,40 @@ export function formatOgfMoneyMainView(
 
   const lines: string[] = [headerLine, totalLine, loadLine];
 
-  const growthTop3 = analytics.topGrowth.slice(0, 3);
+  const showOtherLine = analytics.otherCategoryStats.isNoticeable;
+  if (showOtherLine) {
+    lines.push(
+      `Прочее: <b>${analytics.otherCategoryStats.itemsCount}</b> поз., сумма <b>${formatOgfMoney(analytics.otherCategoryStats.expenseSum)}</b> (в учётных ценах)`,
+    );
+  }
+
+  let maxGrowthBullets = 3;
+  let maxDeclineBullets = 3;
+  if (showOtherLine && analytics.prevCoveredDays > 0) {
+    const potentialLines =
+      lines.length +
+      1 +
+      Math.min(3, analytics.topGrowth.length) +
+      1 +
+      Math.min(3, analytics.topDecline.length) +
+      1;
+    if (potentialLines > MAIN_VIEW_MAX_LINES) {
+      if (analytics.topDecline.length >= 3) {
+        maxDeclineBullets = 2;
+      } else if (analytics.topGrowth.length >= 3) {
+        maxGrowthBullets = 2;
+      }
+    }
+  }
+
+  const growthTop = analytics.topGrowth.slice(0, maxGrowthBullets);
   if (analytics.prevCoveredDays === 0) {
     lines.push('📈 <b>Растёт:</b> нет данных за прошлый период');
-  } else if (growthTop3.length === 0) {
+  } else if (growthTop.length === 0) {
     lines.push('📈 <b>Растёт:</b> нет');
   } else {
     lines.push('📈 <b>Растёт:</b>');
-    for (const item of growthTop3) {
+    for (const item of growthTop) {
       const label = escapeTelegramHtml(
         formatOgfKeyDisplayLabel(item, MAIN_VIEW_MAX_NAME_LEN),
       );
@@ -1687,14 +1767,14 @@ export function formatOgfMoneyMainView(
     }
   }
 
-  const declineTop3 = analytics.topDecline.slice(0, 3);
+  const declineTop = analytics.topDecline.slice(0, maxDeclineBullets);
   if (analytics.prevCoveredDays === 0) {
     lines.push('📉 <b>Падает:</b> нет данных за прошлый период');
-  } else if (declineTop3.length === 0) {
+  } else if (declineTop.length === 0) {
     lines.push('📉 <b>Падает:</b> нет');
   } else {
     lines.push('📉 <b>Падает:</b>');
-    for (const item of declineTop3) {
+    for (const item of declineTop) {
       const label = escapeTelegramHtml(
         formatOgfKeyDisplayLabel(item, MAIN_VIEW_MAX_NAME_LEN),
       );
@@ -1798,9 +1878,15 @@ export function formatOgfMoneyReportView(
         if (cat.expenseSum <= 0) {
           continue;
         }
-        lines.push(
-          `• ${escapeTelegramHtml(truncateLabel(cat.category, nameMaxLen))}: <b>${formatOgfMoney(cat.expenseSum)}</b> (${formatPct(cat.sharePct)}%)`,
-        );
+        if (cat.category === 'Прочее' && analytics.otherCategoryStats.isNoticeable) {
+          lines.push(
+            `• Прочее: <b>${cat.itemsCount}</b> поз., сумма <b>${formatOgfMoney(cat.expenseSum)}</b> (в учётных ценах, ${formatPct(cat.sharePct)}%)`,
+          );
+        } else {
+          lines.push(
+            `• ${escapeTelegramHtml(truncateLabel(cat.category, nameMaxLen))}: <b>${formatOgfMoney(cat.expenseSum)}</b> (${formatPct(cat.sharePct)}%)`,
+          );
+        }
       }
     }
 

@@ -2797,7 +2797,7 @@ export function createBot(
 
   // Пагинация и переключение разделов экрана «🚨 Аномалии»: ogfa:overview | ogfa:sec:<type>:<page>
   bot.callbackQuery(
-    /^ogfa:(overview|sec:(growth|stop|stale|errors|money_jump):(\d+))$/,
+    /^ogfa:(overview|sec:(real_growth|new_or_revived|stop|stale|errors|money_jump):(\d+))$/,
     async (ctx) => {
       if (!ctx.from) {
         return;
@@ -2848,18 +2848,40 @@ export function createBot(
           page,
         });
 
-        try {
-          await ctx.editMessageText(view.text, {
+        // При нажатии «Показать N: <тип>» из обзора отправляем список отдельным сообщением, оставляя обзор нетронутым;
+        // внутри открытого сообщения с деталями раздела (или при возврате в обзор / перелистывании страниц) редактируем сообщение.
+        const cbMsg = ctx.callbackQuery?.message as
+          | {
+              reply_markup?: {
+                inline_keyboard?: Array<Array<{ callback_data?: string }>>;
+              };
+            }
+          | undefined;
+        const fromDetailMessage = Boolean(
+          cbMsg?.reply_markup?.inline_keyboard?.some((row) =>
+            row.some((btn) => btn.callback_data === 'ogfa:overview'),
+          ),
+        );
+
+        if (!isOverview && page === 1 && !fromDetailMessage) {
+          await ctx.reply(view.text, {
             parse_mode: 'HTML',
             reply_markup: view.replyMarkup,
           });
-        } catch (editError) {
-          const msg = editError instanceof Error ? editError.message : '';
-          if (!/message is not modified/i.test(msg)) {
-            await ctx.reply(view.text, {
+        } else {
+          try {
+            await ctx.editMessageText(view.text, {
               parse_mode: 'HTML',
               reply_markup: view.replyMarkup,
             });
+          } catch (editError) {
+            const msg = editError instanceof Error ? editError.message : '';
+            if (!/message is not modified/i.test(msg)) {
+              await ctx.reply(view.text, {
+                parse_mode: 'HTML',
+                reply_markup: view.replyMarkup,
+              });
+            }
           }
         }
         await ctx.answerCallbackQuery().catch(() => {});

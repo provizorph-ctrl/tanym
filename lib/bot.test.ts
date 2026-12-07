@@ -2467,6 +2467,7 @@ test('ogfImport parses 1C Material Statement xlsx with merged cells, cleans cate
   assert.equal(parsed.rows[0].mnn, 'Циклоспорин');
   assert.equal(parsed.rows[0].closing_qty, 143.889);
   assert.equal(parsed.rows[1].category, 'Расходные материалы');
+  assert.deepEqual(parsed.categoriesFound, ['Лексредства ГЗ', 'Расходные материалы']);
 
   // Однодневный период тоже поддерживается
   const singleDayBuf = await buildOgfWorkbookBuffer({
@@ -2479,6 +2480,8 @@ test('ogfImport parses 1C Material Statement xlsx with merged cells, cleans cate
   const reportStr = formatOgfUploadReport(parsed, { replaced: true });
   assert.match(reportStr, /• Период: 01\.12\.2026–03\.12\.2026 \(3 дн\.\)/);
   assert.match(reportStr, /Позиций: 2/);
+  assert.match(reportStr, /Категорий найдено: 2 \(Лексредства ГЗ, Расходные материалы\)/);
+  assert.match(reportStr, /Позиций без категории: 0/);
   assert.match(reportStr, /Пропущено нетоварных строк: 4/);
   assert.match(reportStr, /✅ сошлись/);
   assert.match(reportStr, /Позиций с дробными количествами: 1/);
@@ -5392,13 +5395,15 @@ test('OGF calendar weeks (Asia/Almaty Mon-Sun), boundary crossing exclusion, and
   assert.equal(parseOgfSetArg('/ogf_set ogf_low_days 7.5').ok, false);
   assert.match(formatOgfParamsView({
     ogf_growth_ratio: 1.5,
+    ogf_growth_base_floor: 2,
+    ogf_growth_base_floor_sum: 2000,
     ogf_min_units: 5,
     ogf_min_sum: 5000,
     ogf_money_jump_ratio: 1.3,
     ogf_low_days: 7,
-  }), /ogf_money_jump_ratio/);
+  }), /ogf_growth_base_floor_sum/);
 
-  // 3. Недостаточная история (< 4 полных недель и < 30 дней): growth/stop/stale/money_jump отключены, errors работает
+  // 3. Недостаточная история (< 4 полных недель и < 30 дней): real_growth/new_or_revived/stop/stale/money_jump отключены, errors работает
   const shortReports = [
     { id: 1, date_from: '2026-11-02', date_to: '2026-11-08' }, // 1 полная неделя (7 дн.)
     { id: 2, date_from: '2026-11-09', date_to: '2026-11-12' }, // неполная неделя (4 дн.)
@@ -5512,28 +5517,33 @@ test('OGF calendar weeks (Asia/Almaty Mon-Sun), boundary crossing exclusion, and
 
   // Загружаем данные по W1 (7 однодневных суммируются) и W2, W3, W4
   for (let d = 101; d <= 107; d += 1) {
-    // Рост (GRW01): 2/день в W1 = 14 в неделю
-    addLedger(d, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 200, 0, 2, 198, 2000);
+    // Реальный рост (GRW01): 2/день в W1 = 14 в неделю (>= base_floor 2, сумма 28000 >= 2000)
+    addLedger(d, 'GRW01', 'Меропенем 1 г', 'Лекарства', 200, 0, 2, 198, 2000);
     // Остановка (STP01): 2/день в W1 = 14 в неделю
-    addLedger(d, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 200, 0, 2, 198, 500);
+    addLedger(d, 'STP01', 'Амикацин 500 мг', 'Лекарства', 200, 0, 2, 198, 500);
     // Залежи (STL01): 0 расхода везде при остатке 50 на сумму 50 000
-    addLedger(d, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+    addLedger(d, 'STL01', 'Лежалый препарат', 'Прочее', 50, 0, 0, 50, 1000);
   }
+  // Низкая база (NEW01): в W1 суммарно 1 фл (1000 тг < 2000 и < 2 ед.) -> при скачке до 12 фл в W4 это «Начали часто расходовать»
+  addLedger(101, 'NEW01', 'Редкий раствор', 'Лекарства', 50, 0, 1, 49, 1000);
   // W2 и W3 (недельные)
   for (const rId of [108, 109]) {
-    addLedger(rId, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 150, 0, 14, 136, 2000);
-    addLedger(rId, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 150, 0, 14, 136, 500);
-    addLedger(rId, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+    addLedger(rId, 'GRW01', 'Меропенем 1 г', 'Лекарства', 150, 0, 14, 136, 2000);
+    addLedger(rId, 'NEW01', 'Редкий раствор', 'Лекарства', 49, 0, 1, 48, 1000);
+    addLedger(rId, 'STP01', 'Амикацин 500 мг', 'Лекарства', 150, 0, 14, 136, 500);
+    addLedger(rId, 'STL01', 'Лежалый препарат', 'Прочее', 50, 0, 0, 50, 1000);
   }
-  // W4 (последняя полная неделя): GRW01 вырос с 14 до 42 (×3), STP01 упал до 0 при остатке 100, STL01 без движения
-  addLedger(110, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 136, 0, 42, 94, 2000);
-  addLedger(110, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 100, 0, 0, 100, 500);
-  addLedger(110, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+  // W4 (последняя полная неделя): GRW01 вырос с 14 до 42 (×3), NEW01 вырос с 1 до 12 (низкая база), STP01 упал до 0 при остатке 100, STL01 без движения
+  addLedger(110, 'GRW01', 'Меропенем 1 г', 'Лекарства', 136, 0, 42, 94, 2000);
+  addLedger(110, 'NEW01', 'Редкий раствор', 'Лекарства', 47, 0, 12, 35, 1000);
+  addLedger(110, 'STP01', 'Амикацин 500 мг', 'Лекарства', 100, 0, 0, 100, 500);
+  addLedger(110, 'STL01', 'Лежалый препарат', 'Прочее', 50, 0, 0, 50, 1000);
   // Стыковой отчёт (id=111): если бы попал в W4, испортил бы расчёт остановки (exp=100 для STP01) и дал бы ошибку баланса в последнем отчёте для ERR02
-  addLedger(111, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 94, 0, 0, 94, 2000);
-  addLedger(111, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 100, 0, 0, 100, 500);
-  addLedger(111, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
-  addLedger(111, 'ERR02', 'Ошибка расхода', 'Антибиотики', 5, 0, 12, 0, 1000); // расход 12 > 5 + 0
+  addLedger(111, 'GRW01', 'Меропенем 1 г', 'Лекарства', 94, 0, 0, 94, 2000);
+  addLedger(111, 'NEW01', 'Редкий раствор', 'Лекарства', 35, 0, 0, 35, 1000);
+  addLedger(111, 'STP01', 'Амикацин 500 мг', 'Лекарства', 100, 0, 0, 100, 500);
+  addLedger(111, 'STL01', 'Лежалый препарат', 'Прочее', 50, 0, 0, 50, 1000);
+  addLedger(111, 'ERR02', 'Ошибка расхода', 'Лекарства', 5, 0, 12, 0, 1000); // расход 12 > 5 + 0
 
   const fullMeta = computeOgfAnalysisMetaFromReports(fullReports);
   assert.equal(fullMeta.complete_weeks, 4);
@@ -5554,21 +5564,27 @@ test('OGF calendar weeks (Asia/Almaty Mon-Sun), boundary crossing exclusion, and
     ledger: fullLedger,
   });
   const types = new Set(anomalies.map((a) => a.anomaly_type));
-  assert.ok(types.has('growth'));
+  assert.ok(types.has('real_growth'));
+  assert.ok(types.has('new_or_revived'));
   assert.ok(types.has('stop'));
   assert.ok(types.has('stale'));
   assert.ok(types.has('errors'));
   assert.ok(types.has('money_jump'));
 
-  const grw = anomalies.find((a) => a.anomaly_type === 'growth' && a.code === 'GRW01')!;
+  const grw = anomalies.find((a) => a.anomaly_type === 'real_growth' && a.code === 'GRW01')!;
   assert.equal(grw.baseline_qty, 14);
   assert.equal(grw.current_qty, 42);
   assert.equal(grw.ratio, 3);
 
+  const newRev = anomalies.find((a) => a.anomaly_type === 'new_or_revived' && a.code === 'NEW01')!;
+  assert.equal(newRev.baseline_qty, 1);
+  assert.equal(newRev.current_qty, 12);
+
   const jumpAll = anomalies.find((a) => a.anomaly_type === 'money_jump' && a.code === '__ALL__')!;
   assert.ok((jumpAll.ratio ?? 0) > 2);
 
-  // Для пользователя без ogf_money скрываются money_jump и все денежные суммы, а с ogf_money — всё видно с «в учётных ценах»
+  // Для пользователя без ogf_money скрываются money_jump, знак ₸ и «в учётных ценах»,
+  // но в остальном формат — понятные человеческие фразы
   const viewNoMoney = formatOgfAnomaliesView({
     meta: fullMeta,
     anomalies,
@@ -5576,15 +5592,23 @@ test('OGF calendar weeks (Asia/Almaty Mon-Sun), boundary crossing exclusion, and
   });
   assert.equal(viewNoMoney.text.includes('Скачок в деньгах'), false);
   assert.equal(viewNoMoney.text.includes('в учётных ценах'), false);
+  assert.equal(viewNoMoney.text.includes('₸'), false);
   assert.equal(viewNoMoney.text.includes('50\u00A0000'), false);
+  assert.match(viewNoMoney.text, /Рост: <b>1<\/b> · Начали расходовать: <b>1<\/b>/);
+  assert.match(viewNoMoney.text, /Расход вырос\./);
+  assert.match(viewNoMoney.text, /Начали часто расходовать\./);
+  assert.match(viewNoMoney.text, /обычно ~14 фл\/нед, на прошлой неделе 0\./);
+  assert.match(viewNoMoney.text, /остаток <b>50 фл<\/b>, не расходуется/);
 
   const viewWithMoney = formatOgfAnomaliesView({
     meta: fullMeta,
     anomalies,
     canSeeMoney: true,
   });
-  assert.match(viewWithMoney.text, /Скачок в деньгах/);
+  assert.match(viewWithMoney.text, /Скачок в деньгах: <b>/);
+  assert.match(viewWithMoney.text, /₸/);
   assert.match(viewWithMoney.text, /в учётных ценах/);
+  assert.match(viewWithMoney.text, /остаток на <b>50\u00A0000 ₸<\/b>, не расходуется/);
 
   // 8-недельный график для позиции
   const bars = buildOgf8WeekBars({
@@ -5627,23 +5651,23 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
     ],
   };
 
-  // Генерируем 7 аномалий growth чтобы проверить кнопку «Показать ещё» и пагинацию ogfa:sec:growth:2
+  // Генерируем 22 аномалии real_growth чтобы проверить ограничение обзора до 3 строк, кнопку «Показать 22: Рост» (отдельным сообщением) и пагинацию по 20 позиций
   const sampleAnomalies: import('./ogfAnomalies').OgfAnomalyRow[] = [
-    ...Array.from({ length: 7 }, (_, i) => ({
-      anomaly_type: 'growth' as const,
+    ...Array.from({ length: 22 }, (_, i) => ({
+      anomaly_type: 'real_growth' as const,
       code: i === 0 ? 'ITEM1' : `GR_${i}`,
       name: i === 0 ? 'Меропенем 1 г' : `Препарат роста ${i + 1}`,
       unit: 'фл',
-      category: 'Антибиотики',
+      category: 'Лекарства',
       week_start: '2026-11-23',
       week_end: '2026-11-29',
-      current_qty: 40 - i,
+      current_qty: 60 - i,
       baseline_qty: 10,
-      ratio: (40 - i) / 10,
-      diff_qty: 30 - i,
-      current_sum: (40 - i) * 1000,
+      ratio: (60 - i) / 10,
+      diff_qty: 50 - i,
+      current_sum: (60 - i) * 1000,
       baseline_sum: 10_000,
-      diff_sum: (30 - i) * 1000,
+      diff_sum: (50 - i) * 1000,
       closing_qty: 50,
       closing_sum: 50_000,
       days_without_expense: null,
@@ -5744,7 +5768,7 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
             code: 'ITEM1',
             name: 'Меропенем 1 г',
             unit: 'фл',
-            category: 'Антибиотики',
+            category: 'Лекарства',
             mnn: 'Меропенем',
             closing_qty: 50,
             latest_date_to: '2026-12-03',
@@ -5758,7 +5782,7 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
               code: 'ITEM1',
               name: 'Меропенем 1 г',
               unit: 'фл',
-              category: 'Антибиотики',
+              category: 'Лекарства',
               expense_qty: 40,
               expense_sum: 40_000,
               covered_days: 7,
@@ -5769,7 +5793,7 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
               code: 'ITEM1',
               name: 'Меропенем 1 г',
               unit: 'фл',
-              category: 'Антибиотики',
+              category: 'Лекарства',
               expense_qty: 10,
               expense_sum: 10_000,
               covered_days: 7,
@@ -5789,6 +5813,8 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
         async getOgfParams() {
           return {
             ogf_growth_ratio: Number(metaValues.get('ogf_growth_ratio') ?? 1.5),
+            ogf_growth_base_floor: Number(metaValues.get('ogf_growth_base_floor') ?? 2),
+            ogf_growth_base_floor_sum: Number(metaValues.get('ogf_growth_base_floor_sum') ?? 2000),
             ogf_min_units: Number(metaValues.get('ogf_min_units') ?? 5),
             ogf_min_sum: Number(metaValues.get('ogf_min_sum') ?? 5000),
             ogf_money_jump_ratio: Number(metaValues.get('ogf_money_jump_ratio') ?? 1.3),
@@ -5833,21 +5859,42 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
   await bot.handleUpdate(makeMessageUpdate(982, 1001, '/ogf_params'));
   assert.match(String(calls.at(-1)?.payload.text), /ogf_growth_ratio<\/code> = <b>1\.8<\/b>/);
 
-  // 2. Пользователь 5001 (ogf_access=true, ogf_money=false) не видит суммы, money_jump и получает отказ при ogfa:sec:money_jump:1
+  // 2. Пользователь 5001 (ogf_access=true, ogf_money=false) видит сводку + до 3 позиций без ₸ и без money_jump
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(983, 5001, 'ogf:menu:anomalies'));
-  const anonNoMoney = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  const anonNoMoneyPayload = calls.find((c) => c.method === 'editMessageText')?.payload;
+  const anonNoMoney = String(anonNoMoneyPayload?.text);
   assert.match(anonNoMoney, /Данные: <b>5<\/b> полных недель, <b>35<\/b> дней с отчётами/);
+  assert.match(anonNoMoney, /Рост: <b>22<\/b> · Начали расходовать: <b>0<\/b>/);
+  assert.match(anonNoMoney, /1\. Меропенем 1 г/);
+  assert.match(anonNoMoney, /3\. Препарат роста 3/);
+  assert.equal(anonNoMoney.includes('4. Препарат роста 4'), false);
   assert.equal(anonNoMoney.includes('Скачок в деньгах'), false);
   assert.equal(anonNoMoney.includes('в учётных ценах'), false);
+  assert.equal(anonNoMoney.includes('₸'), false);
+  const overviewBtns = (
+    anonNoMoneyPayload?.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }
+  ).inline_keyboard.flat().map((b) => b.text);
+  assert.ok(overviewBtns.includes('Показать 22: Рост'));
 
-  // Пагинация «Показать ещё: Рост (7)» -> 2-я страница (позиции 6..7)
+  // Нажатие «Показать 22: Рост» (ogfa:sec:real_growth:1) из обзора отправляет отдельное сообщение (sendMessage) с первыми 20 позициями
   calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(984, 5001, 'ogfa:sec:growth:2'));
+  await bot.handleUpdate(makeCallbackUpdate(9830, 5001, 'ogfa:sec:real_growth:1'));
+  const growthP1Payload = calls.find((c) => c.method === 'sendMessage')?.payload;
+  assert.ok(growthP1Payload);
+  assert.equal(calls.some((c) => c.method === 'editMessageText'), false);
+  const growthP1 = String(growthP1Payload.text);
+  assert.match(growthP1, /1\. Меропенем 1 г/);
+  assert.match(growthP1, /20\. Препарат роста 20/);
+  assert.equal(growthP1.includes('21. Препарат роста 21'), false);
+
+  // Пагинация 2-й страницы внутри раздела (ogfa:sec:real_growth:2) -> позиции 21..22
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(984, 5001, 'ogfa:sec:real_growth:2'));
   const growthP2Payload = calls.find((c) => c.method === 'editMessageText')?.payload;
   const growthP2 = String(growthP2Payload?.text);
-  assert.match(growthP2, /6\. Препарат роста 6/);
-  assert.match(growthP2, /7\. Препарат роста 7/);
+  assert.match(growthP2, /21\. Препарат роста 21/);
+  assert.match(growthP2, /22\. Препарат роста 22/);
   const growthP2Btns = (
     growthP2Payload?.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }
   ).inline_keyboard.flat().map((b) => b.text);
@@ -5986,11 +6033,20 @@ test('OGF Dynamics: 8 complete weeks, category filters, % change, <pre> bars and
     computeOgfDynamics,
     formatOgfDynamicsView,
     matchesOgfDynamicsCategory,
+    normalizeCategory,
   } = await import('./ogfFinance');
   const { addDaysIso } = await import('./digest');
 
+  assert.equal(normalizeCategory('1311_Лексредства ГЗ (239/052/102)'), 'Лекарства');
+  assert.equal(normalizeCategory('Лекарственные препараты'), 'Лекарства');
+  assert.equal(normalizeCategory('Перчатки медицинские (ИМН)'), 'ИМН');
+  assert.equal(normalizeCategory('Изделия мед. назначения'), 'ИМН');
+  assert.equal(normalizeCategory('Дезинфицирующие р-ры'), 'Дезсредства');
+  assert.equal(normalizeCategory('Расходные материалы'), 'Прочее');
+  assert.equal(normalizeCategory(null), 'Прочее');
+
   assert.equal(matchesOgfDynamicsCategory('Лекарства', 'drugs'), true);
-  assert.equal(matchesOgfDynamicsCategory('Медикаменты и р-ры', 'drugs'), true);
+  assert.equal(matchesOgfDynamicsCategory('Лексредства ГЗ', 'drugs'), true);
   assert.equal(matchesOgfDynamicsCategory('ИМН', 'imn'), true);
   assert.equal(matchesOgfDynamicsCategory('Изделия медназначения', 'imn'), true);
   assert.equal(matchesOgfDynamicsCategory('Дезсредства', 'dis'), true);
@@ -6950,6 +7006,138 @@ test('Bot OGF flows for Dynamics, Money & ABC (category picker -> Главное
   assert.match(adminDynErr, /Причина:/);
   assert.equal(adminDynErr.includes(config.supabaseServiceRoleKey), false);
 });
+
+test('OGF Part A/B/E: merged col A categories without reset, >10 categories list, schema normalize_category, and «Прочее» weight in Главное/Подробно', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const ExcelJS = (await import('exceljs')).default;
+  const { parseOgfXlsxFile, formatOgfUploadReport } = await import('./ogfImport');
+  const { computeOgfPeriodAnalytics, formatOgfMoneyMainView, formatOgfMoneyReportView } = await import('./ogfFinance');
+
+  // 1. Заголовок категории в объединённой колонке A (A:G), строка склада, «_Склады медсестер», группа без префикса и «Итого» не перетирают currentCategory
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Лист1');
+  ws.getCell('A2').value = 'Материальная ведомость за 3 декабря 2026 г. по счетам: 1311';
+  ws.mergeCells('A2:S2');
+  ws.getCell('A4').value = 'Склад Равно "Отделение ОГФ"';
+  ws.mergeCells('A4:S4');
+
+  const h = ws.getRow(6);
+  h.getCell(2).value = 'Номенклатура';
+  h.getCell(5).value = 'Счет учета';
+  h.getCell(6).value = 'Код';
+  h.getCell(7).value = 'Ед.изм.';
+  h.getCell(9).value = 'Классификатор (МНН)';
+  h.getCell(11).value = 'Начальный остаток';
+  h.getCell(13).value = 'Итого приход';
+  h.getCell(15).value = 'Итого расход';
+  h.getCell(18).value = 'Конечный остаток';
+  const sh = ws.getRow(7);
+  sh.getCell(11).value = 'Количество';
+  sh.getCell(12).value = 'Сумма';
+  sh.getCell(13).value = 'Количество';
+  sh.getCell(14).value = 'Сумма';
+  sh.getCell(15).value = 'Количество';
+  sh.getCell(16).value = 'Сумма';
+  sh.getCell(18).value = 'Количество';
+  sh.getCell(19).value = 'Сумма';
+
+  // Строка склада в колонке A (merged)
+  ws.getCell('A8').value = 'Отделение ОГФ';
+  ws.mergeCells('A8:E8');
+  // Строка категории 1311_... в колонке A (merged A:E)
+  ws.getCell('A9').value = '1311_Лексредства ГЗ (239/052/102)';
+  ws.mergeCells('A9:E9');
+  // Служебная и обычная подгруппа без числового префикса не должны сбросить currentCategory
+  ws.getCell('A10').value = '_Склады медсестер';
+  ws.getCell('B11').value = 'Антибактериальная группа';
+
+  const item1 = ws.getRow(12);
+  item1.getCell(2).value = 'Цефтриаксон 1г';
+  item1.getCell(6).value = '0000111';
+  item1.getCell(7).value = 'фл';
+  item1.getCell(11).value = 20;
+  item1.getCell(12).value = 20_000;
+  item1.getCell(13).value = 0;
+  item1.getCell(14).value = 0;
+  item1.getCell(15).value = 5;
+  item1.getCell(16).value = 5_000;
+  item1.getCell(18).value = 15;
+  item1.getCell(19).value = 15_000;
+
+  ws.getCell('A13').value = '1312_Дезсредства';
+  const item2 = ws.getRow(14);
+  item2.getCell(2).value = 'Хлоргексидин 0,05%';
+  item2.getCell(6).value = '0000222';
+  item2.getCell(7).value = 'фл';
+  item2.getCell(11).value = 10;
+  item2.getCell(12).value = 1_000;
+  item2.getCell(13).value = 0;
+  item2.getCell(14).value = 0;
+  item2.getCell(15).value = 2;
+  item2.getCell(16).value = 200;
+  item2.getCell(18).value = 8;
+  item2.getCell(19).value = 800;
+
+  ws.getCell('A15').value = 'Итого';
+  ws.getRow(15).getCell(15).value = 7;
+
+  const parsed = await parseOgfXlsxFile(Buffer.from(await wb.xlsx.writeBuffer()), 'Отделение ОГФ');
+  assert.equal(parsed.rows[0].category, 'Лексредства ГЗ');
+  assert.equal(parsed.rows[1].category, 'Дезсредства');
+  assert.deepEqual(parsed.categoriesFound, ['Лексредства ГЗ', 'Дезсредства']);
+  assert.equal(parsed.rows.filter((r) => !r.category).length, 0);
+
+  // Проверка усечения > 10 категорий в formatOgfUploadReport
+  const manyCatReport = {
+    ...parsed,
+    categoriesFound: Array.from({ length: 12 }, (_, i) => `Кат_${i + 1}`),
+  };
+  const manyCatText = formatOgfUploadReport(manyCatReport, { replaced: false, uncategorized_count: 0 });
+  assert.match(manyCatText, /• Категорий найдено: 12 \(Кат_1, [\s\S]*Кат_10, …и ещё 2\)/);
+  assert.match(manyCatText, /• Позиций без категории: 0/);
+
+  // 2. Проверка SQL-схемы (normalize_category, ogf_consumption, ogf_anomalies с real_growth/new_or_revived и README)
+  const schemaSql = fs.readFileSync(path.join(process.cwd(), 'supabase/schema.sql'), 'utf8');
+  assert.match(schemaSql, /create or replace function public\.normalize_category\(/i);
+  assert.match(schemaSql, /public\.normalize_category\(lm\.item_category\)/i);
+  assert.match(schemaSql, /ogf_growth_base_floor/);
+  assert.match(schemaSql, /ogf_growth_base_floor_sum/);
+  assert.match(schemaSql, /'real_growth'::text/);
+  assert.match(schemaSql, /'new_or_revived'::text/);
+
+  const readmeMd = fs.readFileSync(path.join(process.cwd(), 'README.md'), 'utf8');
+  assert.match(readmeMd, /Перезалейте боту все ранее загруженные отчёты ОГФ/i);
+
+  // 3. Проверка заметного веса категории «Прочее» в «Главное» (<= 12 строк) и «Подробно»
+  const reps = [
+    { id: 1, date_from: '2026-11-23', date_to: '2026-11-29' },
+    { id: 2, date_from: '2026-11-30', date_to: '2026-12-06' },
+  ];
+  const led = [
+    { report_id: 1, code: 'D1', name: 'Цефтриаксон 1г', unit: 'фл', category: 'Лексредства ГЗ', mnn: 'Цефтриаксон', expense_qty: 10, expense_sum: 80_000 },
+    { report_id: 1, code: 'O1', name: 'Банка стеклянная', unit: 'шт', category: 'Тара прочая', mnn: null, expense_qty: 50, expense_sum: 10_000 },
+    { report_id: 2, code: 'D1', name: 'Цефтриаксон 1г', unit: 'фл', category: 'Лексредства ГЗ', mnn: 'Цефтриаксон', expense_qty: 15, expense_sum: 120_000 },
+    { report_id: 2, code: 'O1', name: 'Банка стеклянная', unit: 'шт', category: 'Тара прочая', mnn: null, expense_qty: 100, expense_sum: 30_000 },
+  ];
+  const analytics = computeOgfPeriodAnalytics({
+    dateFrom: '2026-11-30',
+    dateTo: '2026-12-06',
+    reports: reps,
+    ledger: led,
+  });
+  assert.equal(analytics.otherCategoryStats.isNoticeable, true);
+  assert.equal(analytics.otherCategoryStats.itemsCount, 1);
+  assert.equal(analytics.otherCategoryStats.expenseSum, 30_000);
+
+  const mainV = formatOgfMoneyMainView(analytics, 1, { activePreset: '1w' });
+  assert.ok(mainV.text.split('\n').length <= 12);
+  assert.match(mainV.text, /Прочее: <b>1<\/b> поз\., сумма <b>30\u00A0000<\/b> \(в учётных ценах\)/);
+
+  const detailV = formatOgfMoneyReportView(analytics, { activePreset: '1w' });
+  assert.match(detailV.text, /Прочее: <b>1<\/b> поз\., сумма <b>30\u00A0000<\/b> \(в учётных ценах/);
+});
+
 
 
 

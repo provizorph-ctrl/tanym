@@ -233,7 +233,8 @@ const INT_NUM_FMT = '#,##0';
 const RATIO_NUM_FMT = '0.00';
 
 const ANOMALY_TYPE_TITLES_RU: Record<OgfAnomalyType, string> = {
-  growth: 'Рост расхода',
+  real_growth: 'Расход вырос',
+  new_or_revived: 'Начали часто расходовать',
   stop: 'Остановка расхода',
   stale: 'Залежи (без движения >= 30 дн.)',
   errors: 'Ошибки учёта',

@@ -764,6 +764,44 @@ grant execute on function public.ogf_search_items(text, int, int) to service_rol
 -- Модуль ОГФ (этап 2): аналитика расхода, дневная динамика и поиск для статистики
 -- ============================================================================
 
+-- Единая нормализация названий категорий ОГФ (Лекарства / ИМН / Дезсредства / Прочее)
+drop function if exists public.normalize_category(text);
+
+create or replace function public.normalize_category(p_text text)
+returns text
+language plpgsql
+immutable
+as $$
+declare
+  v_norm text;
+begin
+  v_norm := btrim(
+    regexp_replace(
+      translate(lower(replace(replace(coalesce(p_text, ''), 'Ё', 'е'), 'ё', 'е')), '()', '  '),
+      '\s+',
+      ' ',
+      'g'
+    )
+  );
+
+  if v_norm = '' then
+    return 'Прочее';
+  end if;
+  if v_norm like '%лекар%' or v_norm like '%лексредств%' then
+    return 'Лекарства';
+  end if;
+  if v_norm = 'имн'
+    or v_norm ~ '(^|[^а-яa-z0-9])имн([^а-яa-z0-9]|$)'
+    or v_norm like '%изделия мед%' then
+    return 'ИМН';
+  end if;
+  if v_norm like '%дез%' then
+    return 'Дезсредства';
+  end if;
+  return 'Прочее';
+end;
+$$;
+
 -- Агрегированный расход по ОГФ за последние days дней (от максимальной date_to; null/<=0 = все отчёты)
 drop function if exists public.ogf_consumption(int, text);
 
@@ -891,6 +929,10 @@ begin
     left join latest_closing lc on lc.item_code = a.item_code
     where (
       v_cat is null
+      or (
+        v_cat in ('Лекарства', 'ИМН', 'Дезсредства', 'Прочее')
+        and public.normalize_category(lm.item_category) = v_cat
+      )
       or lower(btrim(coalesce(lm.item_category, ''))) = lower(v_cat)
     )
   )
@@ -1334,7 +1376,7 @@ begin
 end;
 $$;
 
--- Детектор аномалий ОГФ (growth, stop, stale, errors, money_jump) с параметрами из таблицы meta
+-- Детектор аномалий ОГФ (real_growth, new_or_revived, stop, stale, errors, money_jump) с параметрами из таблицы meta
 drop function if exists public.ogf_anomalies();
 
 create or replace function public.ogf_anomalies()
@@ -1372,6 +1414,8 @@ declare
   v_min_date_from date;
   v_total_covered_days int := 0;
   v_growth_ratio numeric;
+  v_growth_base_floor numeric;
+  v_growth_base_floor_sum numeric;
   v_min_units numeric;
   v_min_sum numeric;
   v_money_jump_ratio numeric;
@@ -1396,6 +1440,18 @@ begin
   from public.meta m
   where m.key = 'ogf_growth_ratio';
   v_growth_ratio := coalesce(v_growth_ratio, 1.5);
+
+  select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
+  into v_growth_base_floor
+  from public.meta m
+  where m.key = 'ogf_growth_base_floor';
+  v_growth_base_floor := coalesce(v_growth_base_floor, 2);
+
+  select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
+  into v_growth_base_floor_sum
+  from public.meta m
+  where m.key = 'ogf_growth_base_floor_sum';
+  v_growth_base_floor_sum := coalesce(v_growth_base_floor_sum, 2000);
 
   select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
   into v_min_units
@@ -1511,10 +1567,14 @@ begin
     where v_prev_week_count >= 3
     group by l.code
   ),
-  -- 1. Рост расхода (growth)
+  -- 1. Рост расхода (real_growth / new_or_revived)
   growth_anomalies as (
     select
-      'growth'::text as a_type,
+      case
+        when pi.base_qty < v_growth_base_floor or pi.base_sum < v_growth_base_floor_sum
+          then 'new_or_revived'::text
+        else 'real_growth'::text
+      end as a_type,
       li.item_code,
       lm.item_name,
       lm.item_unit,
@@ -1704,27 +1764,25 @@ begin
   ),
   last_money_cat as (
     select
-      nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') as cat_name,
+      public.normalize_category(coalesce(nullif(btrim(l.category), ''), i.category, '')) as cat_name,
       sum(l.expense_sum)::numeric as cur_sum
     from public.ogf_ledger l
     join in_week_reports wr on wr.id = l.report_id
     left join public.ogf_items i on i.code = l.code
     where v_last_week_start is not null
       and wr.w_start = v_last_week_start
-      and nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') is not null
-    group by nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '')
+    group by public.normalize_category(coalesce(nullif(btrim(l.category), ''), i.category, ''))
   ),
   prev_money_cat as (
     select
-      nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') as cat_name,
+      public.normalize_category(coalesce(nullif(btrim(l.category), ''), i.category, '')) as cat_name,
       (sum(l.expense_sum) / nullif(v_prev_week_count, 0))::numeric as base_sum
     from public.ogf_ledger l
     join in_week_reports wr on wr.id = l.report_id
     join prev_week_starts pw on pw.w_start = wr.w_start
     left join public.ogf_items i on i.code = l.code
     where v_prev_week_count >= 3
-      and nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '') is not null
-    group by nullif(btrim(coalesce(nullif(btrim(l.category), ''), i.category, '')), '')
+    group by public.normalize_category(coalesce(nullif(btrim(l.category), ''), i.category, ''))
   ),
   money_jump_anomalies as (
     select
@@ -1782,15 +1840,20 @@ begin
       and (lc_cat.cur_sum / pc_cat.base_sum) >= v_money_jump_ratio
   ),
   all_anomalies as (
-    select *, 1 as sec_order, coalesce(calc_ratio, 0) as sort_primary, coalesce(d_qty, 0) as sort_secondary from growth_anomalies
+    select
+      *,
+      case when a_type = 'real_growth' then 1 else 2 end as sec_order,
+      coalesce(calc_ratio, 0) as sort_primary,
+      coalesce(d_qty, 0) as sort_secondary
+    from growth_anomalies
     union all
-    select *, 2 as sec_order, coalesce(base_qty, 0) as sort_primary, coalesce(c_qty, 0) as sort_secondary from stop_anomalies
+    select *, 3 as sec_order, coalesce(base_qty, 0) as sort_primary, coalesce(c_qty, 0) as sort_secondary from stop_anomalies
     union all
-    select *, 3 as sec_order, coalesce(c_sum, 0) as sort_primary, coalesce(c_qty, 0) as sort_secondary from stale_anomalies
+    select *, 4 as sec_order, coalesce(c_sum, 0) as sort_primary, coalesce(c_qty, 0) as sort_secondary from stale_anomalies
     union all
-    select *, 4 as sec_order, coalesce(abs(c_qty), 0) as sort_primary, coalesce(abs(d_qty), 0) as sort_secondary from error_anomalies
+    select *, 5 as sec_order, coalesce(abs(c_qty), 0) as sort_primary, coalesce(abs(d_qty), 0) as sort_secondary from error_anomalies
     union all
-    select *, 5 as sec_order, case when item_code = '__ALL__' then 1000000 else coalesce(calc_ratio, 0) end as sort_primary, coalesce(d_sum, 0) as sort_secondary from money_jump_anomalies
+    select *, 6 as sec_order, case when item_code = '__ALL__' then 1000000 else coalesce(calc_ratio, 0) end as sort_primary, coalesce(d_sum, 0) as sort_secondary from money_jump_anomalies
   )
   select
     aa.a_type,
@@ -1816,6 +1879,9 @@ begin
   order by aa.sec_order asc, aa.sort_primary desc, aa.sort_secondary desc, aa.item_name asc;
 end;
 $$;
+
+revoke all on function public.normalize_category(text) from public, anon, authenticated;
+grant execute on function public.normalize_category(text) to service_role;
 
 revoke all on function public.ogf_consumption(int, text) from public, anon, authenticated;
 grant execute on function public.ogf_consumption(int, text) to service_role;

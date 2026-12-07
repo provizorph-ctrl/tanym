@@ -1,5 +1,6 @@
 import { InlineKeyboard } from 'grammy';
 import { addDaysIso } from './digest';
+import { normalizeCategory } from './ogfFinance';
 import { formatIsoDateRu } from './ogfImport';
 import { escapeTelegramHtml, truncateLabel } from './stockSearch';
 
@@ -38,17 +39,19 @@ function formatOgfMoney(value: number): string {
   return trimmedFrac ? `${formattedInt}.${trimmedFrac}` : formattedInt;
 }
 
-export const OGF_ANOMALIES_PAGE_SIZE = 5;
+export const OGF_ANOMALIES_OVERVIEW_LIMIT = 3;
+export const OGF_ANOMALIES_PAGE_SIZE = 20;
 export const OGF_ANOMALIES_MIN_WEEKS = 4;
 export const OGF_ANOMALIES_MIN_STALE_DAYS = 30;
-export const OGF_ANOMALIES_NAME_MAX_LEN = 50;
+export const OGF_ANOMALIES_NAME_MAX_LEN = 46;
 export const OGF_MAX_TELEGRAM_MESSAGE_LEN = 4096;
 
 /**
  * Допустимые типы аномалий ОГФ, возвращаемые SQL-функцией ogf_anomalies.
  */
 export type OgfAnomalyType =
-  | 'growth'
+  | 'real_growth'
+  | 'new_or_revived'
   | 'stop'
   | 'stale'
   | 'errors'
@@ -121,6 +124,8 @@ export interface OgfAnomalyRow {
  */
 export interface OgfParams {
   ogf_growth_ratio: number;
+  ogf_growth_base_floor: number;
+  ogf_growth_base_floor_sum: number;
   ogf_min_units: number;
   ogf_min_sum: number;
   ogf_money_jump_ratio: number;
@@ -151,6 +156,24 @@ export const OGF_PARAM_DEFS: Record<OgfParamKey, OgfParamDefinition> = {
     integerOnly: false,
     label: 'Кратность роста расхода',
     hint: 'во сколько раз расход недели должен превысить среднее (по умолчанию 1.5)',
+  },
+  ogf_growth_base_floor: {
+    key: 'ogf_growth_base_floor',
+    defaultValue: 2,
+    min: 0,
+    max: 1_000_000,
+    integerOnly: false,
+    label: 'Порог базового кол-ва для реального роста (ед./нед)',
+    hint: 'ниже этого среднего кол-ва рост считается «Начали часто расходовать» (по умолчанию 2)',
+  },
+  ogf_growth_base_floor_sum: {
+    key: 'ogf_growth_base_floor_sum',
+    defaultValue: 2000,
+    min: 0,
+    max: 1_000_000_000,
+    integerOnly: false,
+    label: 'Порог базовой суммы для реального роста (в учётных ценах)',
+    hint: 'ниже этой средней суммы/нед рост считается «Начали часто расходовать» (по умолчанию 2000)',
   },
   ogf_min_units: {
     key: 'ogf_min_units',
@@ -194,6 +217,8 @@ export const OGF_PARAM_KEYS = Object.keys(OGF_PARAM_DEFS) as OgfParamKey[];
 
 export const DEFAULT_OGF_PARAMS: OgfParams = {
   ogf_growth_ratio: OGF_PARAM_DEFS.ogf_growth_ratio.defaultValue,
+  ogf_growth_base_floor: OGF_PARAM_DEFS.ogf_growth_base_floor.defaultValue,
+  ogf_growth_base_floor_sum: OGF_PARAM_DEFS.ogf_growth_base_floor_sum.defaultValue,
   ogf_min_units: OGF_PARAM_DEFS.ogf_min_units.defaultValue,
   ogf_min_sum: OGF_PARAM_DEFS.ogf_min_sum.defaultValue,
   ogf_money_jump_ratio: OGF_PARAM_DEFS.ogf_money_jump_ratio.defaultValue,
@@ -201,7 +226,8 @@ export const DEFAULT_OGF_PARAMS: OgfParams = {
 };
 
 const OGF_SECTION_ORDER: readonly OgfAnomalyType[] = [
-  'growth',
+  'real_growth',
+  'new_or_revived',
   'stop',
   'stale',
   'errors',
@@ -213,22 +239,33 @@ interface SectionMetaConfig {
   icon: string;
   title: string;
   shortTitle: string;
+  summaryLabel: string;
   emptyText: string;
 }
 
 const SECTION_CONFIGS: Record<OgfAnomalyType, SectionMetaConfig> = {
-  growth: {
-    type: 'growth',
+  real_growth: {
+    type: 'real_growth',
     icon: '📈',
-    title: 'Рост расхода',
+    title: 'Расход вырос',
     shortTitle: 'Рост',
-    emptyText: 'Резкого роста расхода не обнаружено.',
+    summaryLabel: 'Рост',
+    emptyText: 'Реального роста расхода не обнаружено.',
+  },
+  new_or_revived: {
+    type: 'new_or_revived',
+    icon: '🆕',
+    title: 'Начали часто расходовать',
+    shortTitle: 'Начали расходовать',
+    summaryLabel: 'Начали расходовать',
+    emptyText: 'Позиций с резким стартом с низкой базы нет.',
   },
   stop: {
     type: 'stop',
     icon: '⏸',
     title: 'Остановка',
     shortTitle: 'Остановка',
+    summaryLabel: 'Остановка',
     emptyText: 'Остановок расхода при наличии остатка нет.',
   },
   stale: {
@@ -236,6 +273,7 @@ const SECTION_CONFIGS: Record<OgfAnomalyType, SectionMetaConfig> = {
     icon: '📦',
     title: 'Залежи',
     shortTitle: 'Залежи',
+    summaryLabel: 'Залежи',
     emptyText: 'Позиций без движения за 30 дней не обнаружено.',
   },
   errors: {
@@ -243,6 +281,7 @@ const SECTION_CONFIGS: Record<OgfAnomalyType, SectionMetaConfig> = {
     icon: '⚠️',
     title: 'Ошибки учёта',
     shortTitle: 'Ошибки',
+    summaryLabel: 'Ошибки',
     emptyText: 'Ошибок учёта и отрицательных остатков нет.',
   },
   money_jump: {
@@ -250,6 +289,7 @@ const SECTION_CONFIGS: Record<OgfAnomalyType, SectionMetaConfig> = {
     icon: '💰',
     title: 'Скачок в деньгах',
     shortTitle: 'Деньги',
+    summaryLabel: 'Скачок в деньгах',
     emptyText: 'Скачков расхода в учётных ценах не обнаружено.',
   },
 };
@@ -285,7 +325,7 @@ export function parseOgfSetArg(
   if (!/^\d+(?:\.\d+)?$/.test(normalizedNum)) {
     return {
       ok: false,
-      error: `Значение параметра «${def.key}» должно быть положительным числом.`,
+      error: `Значение параметра «${def.key}» должно быть неотрицательным числом.`,
     };
   }
 
@@ -689,7 +729,7 @@ export function computeOgfAnomaliesFromData(params: {
       const wStart = inWeekReports.get(row.report_id);
       if (!wStart) continue;
 
-      const catClean = row.category?.trim() || null;
+      const catNorm = normalizeCategory(row.category);
 
       if (wStart === lastWeekStart) {
         const cur = lastWeekItems.get(row.code) ?? { qty: 0, sum: 0 };
@@ -698,9 +738,7 @@ export function computeOgfAnomaliesFromData(params: {
         lastWeekItems.set(row.code, cur);
 
         lastMoneyAll += row.expense_sum;
-        if (catClean) {
-          lastMoneyCat.set(catClean, (lastMoneyCat.get(catClean) ?? 0) + row.expense_sum);
-        }
+        lastMoneyCat.set(catNorm, (lastMoneyCat.get(catNorm) ?? 0) + row.expense_sum);
       } else if (prevSet.has(wStart)) {
         const cur = prevWeekItems.get(row.code) ?? { qty: 0, sum: 0 };
         cur.qty += row.expense_qty;
@@ -708,19 +746,17 @@ export function computeOgfAnomaliesFromData(params: {
         prevWeekItems.set(row.code, cur);
 
         prevMoneyAllTotal += row.expense_sum;
-        if (catClean) {
-          prevMoneyCatTotal.set(
-            catClean,
-            (prevMoneyCatTotal.get(catClean) ?? 0) + row.expense_sum,
-          );
-        }
+        prevMoneyCatTotal.set(
+          catNorm,
+          (prevMoneyCatTotal.get(catNorm) ?? 0) + row.expense_sum,
+        );
       }
     }
 
     const prevDivisor = prevWeekStarts.length;
     const lastWeekEnd = addDaysIso(lastWeekStart, 6);
 
-    // 1. Рост расхода (growth)
+    // 1. Рост расхода с разделением на «Расход вырос» (real_growth) и «Начали часто расходовать» (new_or_revived)
     for (const [code, cur] of lastWeekItems.entries()) {
       const prev = prevWeekItems.get(code);
       if (!prev || cur.qty <= 0 || prev.qty <= 0) continue;
@@ -736,8 +772,16 @@ export function computeOgfAnomaliesFromData(params: {
         const itemMeta = latestItemMeta.get(code);
         const closing = latestClosing.get(code);
         if (!itemMeta) continue;
+
+        const isLowBase =
+          baseQty < cfg.ogf_growth_base_floor ||
+          baseSum < cfg.ogf_growth_base_floor_sum;
+        const anomalyType: OgfAnomalyType = isLowBase
+          ? 'new_or_revived'
+          : 'real_growth';
+
         anomalies.push({
-          anomaly_type: 'growth',
+          anomaly_type: anomalyType,
           code,
           name: itemMeta.name,
           unit: itemMeta.unit,
@@ -988,7 +1032,8 @@ function sortAnomalies(rows: OgfAnomalyRow[]): OgfAnomalyRow[] {
     if (sa !== sb) return sa - sb;
 
     switch (a.anomaly_type) {
-      case 'growth': {
+      case 'real_growth':
+      case 'new_or_revived': {
         const ra = a.ratio ?? 0;
         const rb = b.ratio ?? 0;
         if (rb !== ra) return rb - ra;
@@ -1031,7 +1076,7 @@ function sortAnomalies(rows: OgfAnomalyRow[]): OgfAnomalyRow[] {
 }
 
 /**
- * Форматирует одну аномалию (1–2 строки под мобильный экран) с учётом прав на суммы и меткой «в учётных ценах».
+ * Форматирует одну аномалию одной понятной человеческой фразой с учётом прав на суммы (₸).
  */
 function formatSingleAnomalyItem(
   row: OgfAnomalyRow,
@@ -1041,40 +1086,56 @@ function formatSingleAnomalyItem(
 ): string {
   const safeName = escapeTelegramHtml(truncateLabel(row.name, nameMaxLen));
   const safeUnit = escapeTelegramHtml(row.unit);
+  const unitSuffix = safeUnit ? ` ${safeUnit}` : '';
 
   switch (row.anomaly_type) {
-    case 'growth': {
+    case 'real_growth': {
       const baseStr = formatOgfQuantity(row.baseline_qty);
       const curStr = formatOgfQuantity(row.current_qty);
-      const diffStr = formatOgfQuantity(row.diff_qty);
-      const ratioStr = formatRatioBadge(row.ratio);
-      const moneyPart =
-        canSeeMoney && row.diff_sum > 0
-          ? ` (+${formatOgfMoney(row.diff_sum)} в учётных ценах)`
+      const approxMoney =
+        canSeeMoney && row.current_sum > 0
+          ? ` (≈${formatOgfMoney(row.current_sum)} ₸)`
           : '';
-      return `${index}. ${safeName}\n   было ~${baseStr} → стало <b>${curStr} ${safeUnit}</b> (${ratioStr}, +${diffStr})${moneyPart}`;
+      return `${index}. ${safeName} — за неделю <b>${curStr}${unitSuffix}</b>${approxMoney}, обычно ~${baseStr}${unitSuffix}. Расход вырос.`;
+    }
+
+    case 'new_or_revived': {
+      const baseStr = formatOgfQuantity(row.baseline_qty);
+      const curStr = formatOgfQuantity(row.current_qty);
+      const approxMoney =
+        canSeeMoney && row.current_sum > 0
+          ? ` (≈${formatOgfMoney(row.current_sum)} ₸)`
+          : '';
+      return `${index}. ${safeName} — за неделю <b>${curStr}${unitSuffix}</b>${approxMoney}, обычно ~${baseStr}${unitSuffix}. Начали часто расходовать.`;
     }
 
     case 'stop': {
       const baseStr = formatOgfQuantity(row.baseline_qty);
-      const closeStr = formatOgfQuantity(row.closing_qty);
-      return `${index}. ${safeName}\n   было ~${baseStr} ${safeUnit}/нед → <b>0</b> · ост. <b>${closeStr} ${safeUnit}</b>`;
+      return `${index}. ${safeName} — обычно ~${baseStr}${unitSuffix}/нед, на прошлой неделе 0.`;
     }
 
     case 'stale': {
       const closeStr = formatOgfQuantity(row.closing_qty);
       const days = row.days_without_expense ?? 30;
-      const moneyPart = canSeeMoney
-        ? ` · <b>${formatOgfMoney(row.closing_sum)}</b> (в учётных ценах)`
-        : '';
-      return `${index}. ${safeName}\n   ост. <b>${closeStr} ${safeUnit}</b>${moneyPart} · без расхода ${days} дн.`;
+      if (canSeeMoney) {
+        return `${index}. ${safeName} — остаток на <b>${formatOgfMoney(row.closing_sum)} ₸</b>, не расходуется ${days} дн.`;
+      }
+      return `${index}. ${safeName} — остаток <b>${closeStr}${unitSuffix}</b>, не расходуется ${days} дн.`;
     }
 
     case 'errors': {
-      const reason = escapeTelegramHtml(row.error_reason ?? 'Ошибка учёта');
-      const closeStr = formatOgfQuantity(row.closing_qty);
-      const dateStr = row.report_date ? ` · ${formatIsoDateRu(row.report_date)}` : '';
-      return `${index}. ${safeName}\n   ${reason} · ост. <b>${closeStr} ${safeUnit}</b>${dateStr}`;
+      const closeAbs = formatOgfQuantity(Math.abs(row.closing_qty));
+      const signedClose = row.closing_qty < 0 ? `−${closeAbs}` : closeAbs;
+      if (row.error_reason === 'Отрицательный остаток') {
+        return `${index}. ${safeName} — отрицательный остаток (${signedClose}${unitSuffix}).`;
+      }
+      if (row.error_reason === 'Расход больше остатка и прихода') {
+        const expStr = formatOgfQuantity(row.current_qty);
+        const availStr = formatOgfQuantity(row.baseline_qty);
+        return `${index}. ${safeName} — расход (${expStr}${unitSuffix}) больше остатка и прихода (${availStr}${unitSuffix}).`;
+      }
+      const reason = escapeTelegramHtml((row.error_reason ?? 'ошибка учёта').toLowerCase());
+      return `${index}. ${safeName} — ${reason} (остаток ${signedClose}${unitSuffix}).`;
     }
 
     case 'money_jump': {
@@ -1085,13 +1146,15 @@ function formatSingleAnomalyItem(
       const baseSumStr = formatOgfMoney(row.baseline_sum);
       const curSumStr = formatOgfMoney(row.current_sum);
       const ratioStr = formatRatioBadge(row.ratio);
-      return `${index}. ${titleLabel}\n   было ~${baseSumStr} → стало <b>${curSumStr}</b> (в учётных ценах, ${ratioStr})`;
+      return `${index}. ${titleLabel} — за неделю <b>${curSumStr} ₸</b>, обычно ~${baseSumStr} ₸ (${ratioStr}).`;
     }
   }
 }
 
 /**
- * Собирает экран раздела «🚨 Аномалии» (обзор всех разделов или пагинация внутри одного раздела).
+ * Собирает экран раздела «🚨 Аномалии»:
+ * - обзор: строка счётчиков наверху + не более 3 строк на тип + кнопки «Показать N: <тип>» (открываются отдельным сообщением по 20 позиций);
+ * - детали раздела: пагинация по 20 позиций.
  */
 export function formatOgfAnomaliesView(params: {
   meta: OgfAnalysisMeta;
@@ -1100,8 +1163,10 @@ export function formatOgfAnomaliesView(params: {
   section?: OgfAnomalyType | null;
   page?: number;
   pageSize?: number;
+  overviewLimit?: number;
 }): { text: string; replyMarkup: InlineKeyboard } {
   const pageSize = params.pageSize ?? OGF_ANOMALIES_PAGE_SIZE;
+  const overviewLimit = params.overviewLimit ?? OGF_ANOMALIES_OVERVIEW_LIMIT;
   const visibleSections = params.canSeeMoney
     ? OGF_SECTION_ORDER
     : OGF_SECTION_ORDER.filter((s) => s !== 'money_jump');
@@ -1128,7 +1193,8 @@ export function formatOgfAnomaliesView(params: {
 
   const checkRequirementNotice = (sec: OgfAnomalyType): string | null => {
     switch (sec) {
-      case 'growth':
+      case 'real_growth':
+      case 'new_or_revived':
       case 'stop':
       case 'money_jump':
         if (params.meta.complete_weeks < OGF_ANOMALIES_MIN_WEEKS) {
@@ -1160,10 +1226,13 @@ export function formatOgfAnomaliesView(params: {
         `Последняя полная неделя: ${formatIsoDateShortRu(params.meta.last_complete_week_start)}–${formatIsoDateShortRu(params.meta.last_complete_week_end)}`,
       );
     }
+    if (params.canSeeMoney) {
+      lines.push('<i>Суммы в ₸ указаны в учётных ценах.</i>');
+    }
     return lines;
   };
 
-  // Режим просмотра конкретного раздела с пагинацией по 5 строк
+  // Режим просмотра конкретного раздела (до 20 позиций на сообщение)
   if (selectedSection) {
     const secCfg = SECTION_CONFIGS[selectedSection];
     const secRows = bySection.get(selectedSection) ?? [];
@@ -1220,13 +1289,13 @@ export function formatOgfAnomaliesView(params: {
     return { text, replyMarkup: keyboard };
   }
 
-  // Режим общего обзора: по 5 позиций из каждого раздела + кнопки «Показать ещё»
+  // Режим общего обзора: строка счётчиков наверху + не более 3 строк на раздел + кнопки «Показать N: <тип>»
   const keyboard = new InlineKeyboard();
   const moreSections: Array<{ cfg: SectionMetaConfig; count: number }> = [];
   for (const sec of visibleSections) {
     const reqNotice = checkRequirementNotice(sec);
     const rows = reqNotice ? [] : (bySection.get(sec) ?? []);
-    if (rows.length > pageSize) {
+    if (rows.length > overviewLimit) {
       moreSections.push({ cfg: SECTION_CONFIGS[sec], count: rows.length });
     }
   }
@@ -1235,7 +1304,7 @@ export function formatOgfAnomaliesView(params: {
       keyboard.row();
     }
     keyboard.text(
-      `Показать ещё: ${entry.cfg.shortTitle} (${entry.count})`,
+      `Показать ${entry.count}: ${entry.cfg.shortTitle}`,
       `ogfa:sec:${entry.cfg.type}:1`,
     );
   });
@@ -1244,14 +1313,22 @@ export function formatOgfAnomaliesView(params: {
   }
   keyboard.text('⬅️ Меню ОГФ', 'ogf:menu:home');
 
+  const summaryParts = visibleSections.map((sec) => {
+    const cfg = SECTION_CONFIGS[sec];
+    const reqNotice = checkRequirementNotice(sec);
+    const count = reqNotice ? 0 : (bySection.get(sec)?.length ?? 0);
+    return `${cfg.summaryLabel}: <b>${count}</b>`;
+  });
+  const summaryLine = summaryParts.join(' · ');
+
   const renderOverview = (nameMaxLen: number, perSecLimit: number): string => {
-    const lines = buildHeaderLines();
+    const lines = [...buildHeaderLines(), summaryLine];
     for (const sec of visibleSections) {
       const cfg = SECTION_CONFIGS[sec];
       const reqNotice = checkRequirementNotice(sec);
       const secRows = reqNotice ? [] : (bySection.get(sec) ?? []);
 
-      lines.push('', `${cfg.icon} <b>${cfg.title}</b>`);
+      lines.push('', `${cfg.icon} <b>${cfg.title}</b> (${secRows.length})`);
       if (reqNotice) {
         lines.push(reqNotice);
         continue;
@@ -1268,20 +1345,20 @@ export function formatOgfAnomaliesView(params: {
         );
       });
       if (secRows.length > slice.length) {
-        lines.push(`… и ещё ${secRows.length - slice.length} (см. «Показать ещё»)`);
+        lines.push(`… и ещё ${secRows.length - slice.length} (см. «Показать ${secRows.length}: ${cfg.shortTitle}»)`);
       }
     }
     return lines.join('\n');
   };
 
   let nameMax = OGF_ANOMALIES_NAME_MAX_LEN;
-  let perSecLimit = pageSize;
+  let perSecLimit = overviewLimit;
   let text = renderOverview(nameMax, perSecLimit);
   while (text.length > OGF_MAX_TELEGRAM_MESSAGE_LEN && nameMax > 18) {
     nameMax = Math.max(18, nameMax - 8);
     text = renderOverview(nameMax, perSecLimit);
   }
-  while (text.length > OGF_MAX_TELEGRAM_MESSAGE_LEN && perSecLimit > 2) {
+  while (text.length > OGF_MAX_TELEGRAM_MESSAGE_LEN && perSecLimit > 1) {
     perSecLimit -= 1;
     text = renderOverview(nameMax, perSecLimit);
   }
@@ -1390,14 +1467,25 @@ export function formatItemAnomaliesBlock(
   for (const a of filtered) {
     const safeUnit = escapeTelegramHtml(a.unit);
     switch (a.anomaly_type) {
-      case 'growth': {
+      case 'real_growth': {
         const ratioStr = formatRatioBadge(a.ratio);
         const moneyNote =
           canSeeMoney && a.diff_sum > 0
             ? ` (+${formatOgfMoney(a.diff_sum)} в учётных ценах)`
             : '';
         lines.push(
-          `• 📈 Рост расхода: было ~${formatOgfQuantity(a.baseline_qty)} → стало <b>${formatOgfQuantity(a.current_qty)} ${safeUnit}</b> (${ratioStr})${moneyNote}`,
+          `• 📈 Расход вырос: было ~${formatOgfQuantity(a.baseline_qty)} → стало <b>${formatOgfQuantity(a.current_qty)} ${safeUnit}</b> (${ratioStr})${moneyNote}`,
+        );
+        break;
+      }
+      case 'new_or_revived': {
+        const ratioStr = formatRatioBadge(a.ratio);
+        const moneyNote =
+          canSeeMoney && a.diff_sum > 0
+            ? ` (+${formatOgfMoney(a.diff_sum)} в учётных ценах)`
+            : '';
+        lines.push(
+          `• 🆕 Начали часто расходовать: было ~${formatOgfQuantity(a.baseline_qty)} → стало <b>${formatOgfQuantity(a.current_qty)} ${safeUnit}</b> (${ratioStr})${moneyNote}`,
         );
         break;
       }
@@ -1447,8 +1535,10 @@ export function rankAnomaliesForSummary(
         return 10_000 + Math.abs(a.closing_qty);
       case 'money_jump':
         return 8_000 + (a.code === '__ALL__' ? 1000 : 0) + (a.ratio ?? 1) * 100;
-      case 'growth':
+      case 'real_growth':
         return 6_000 + (a.ratio ?? 1) * 100 + Math.min(a.diff_qty, 500);
+      case 'new_or_revived':
+        return 5_000 + (a.ratio ?? 1) * 80 + Math.min(a.diff_qty, 500);
       case 'stop':
         return 4_000 + Math.min(a.baseline_qty, 1000);
       case 'stale':
@@ -1482,8 +1572,10 @@ export function formatSummaryAnomaliesLines(
     const safeUnit = escapeTelegramHtml(row.unit);
 
     switch (row.anomaly_type) {
-      case 'growth':
+      case 'real_growth':
         return `• 📈 ${safeName}: ${formatRatioBadge(row.ratio)} (+${formatOgfQuantity(row.diff_qty)} ${safeUnit})`;
+      case 'new_or_revived':
+        return `• 🆕 ${safeName}: начали расходовать (+${formatOgfQuantity(row.diff_qty)} ${safeUnit})`;
       case 'stop':
         return `• ⏸ ${safeName}: остановка (ост. ${formatOgfQuantity(row.closing_qty)} ${safeUnit})`;
       case 'stale': {

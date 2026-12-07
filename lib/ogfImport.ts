@@ -63,6 +63,7 @@ export interface OgfImportReport {
   fractionalCount: number;
   formulaMismatchCount: number;
   totalsCheck: OgfTotalsCheck;
+  categoriesFound?: string[];
 }
 
 /**
@@ -396,7 +397,7 @@ export function cleanOgfCategory(raw: string): string | null {
     return null;
   }
   const withoutPrefix = collapsed.replace(/^\d+[_\s-]+/, '');
-  const withoutParens = withoutPrefix.replace(/\s*\([^)]*\)/g, '');
+  const withoutParens = withoutPrefix.replace(/(?:\s*\([^)]*\))+\s*$/u, '');
   const cleaned = collapseWhitespace(withoutParens);
   return cleaned || null;
 }
@@ -1288,6 +1289,8 @@ export async function parseOgfXlsxFile(
   const dedupedRows = new Map<string, OgfLedgerRowInput>();
   const normalizedExpectedWarehouse = normalizeWarehouseLabel(foundWarehouse);
   let currentCategory: string | null = null;
+  const categoriesFound: string[] = [];
+  const categoriesFoundSet = new Set<string>();
   let fileTotals: OgfTotalsSummary | null = null;
   let hasExactColATotal = false;
   let skippedNonItemCount = 0;
@@ -1457,21 +1460,43 @@ export async function parseOgfXlsxFile(
     // Нетоварная строка (группа, склад, категория, строка без кода/ед.изм. и т.п.) — пропускаем
     skippedNonItemCount += 1;
 
-    // Если это строка категории вида «1311_Лексредства ГЗ (239/052/102)» — запоминаем текущую категорию
-    const categoryCandidate = nameText || colBText;
-    if (!codeText && !unitText && categoryCandidate) {
-      const normalizedCandidate = normalizeWarehouseLabel(categoryCandidate);
-      const isIgnoredForCategory =
-        normalizedCandidate === normalizedExpectedWarehouse ||
-        /^\d+$/.test(categoryCandidate) ||
-        /^склад(?:\s|$)/iu.test(categoryCandidate) ||
-        categoryCandidate.startsWith('_') ||
-        /^итого(?:\s|$)/iu.test(categoryCandidate);
+    // Если это заголовок категории вида «1311_Лексредства ГЗ (239/052/102)» (в Номенклатуре, A, B или соседней левой колонке),
+    // запоминаем currentCategory. Прочие нетоварные строки (склад, _Склады медсестер, Итого, подгруппы) currentCategory не перетирают.
+    if (!codeText && !unitText) {
+      const candidateCols: string[] = [nameText, colBText, colAText];
+      for (let c = 1; c < columns.code; c += 1) {
+        if (c === columns.name || c === 1 || c === 2 || c === columns.account) {
+          continue;
+        }
+        candidateCols.push(extractOwnColumnText(row, c));
+      }
 
-      if (!isIgnoredForCategory) {
-        const parsedCategory = cleanOgfCategory(categoryCandidate);
-        if (parsedCategory) {
+      const seenCandidates = new Set<string>();
+      for (const candidate of candidateCols) {
+        if (!candidate || seenCandidates.has(candidate)) {
+          continue;
+        }
+        seenCandidates.add(candidate);
+
+        const normalizedCandidate = normalizeWarehouseLabel(candidate);
+        const isIgnoredForCategory =
+          normalizedCandidate === normalizedExpectedWarehouse ||
+          /^\d+$/.test(candidate) ||
+          /^(?:склад|итого)(?:\s|$)/iu.test(candidate) ||
+          candidate.startsWith('_');
+
+        if (isIgnoredForCategory || !/^\d+_\s*\S/u.test(candidate)) {
+          continue;
+        }
+
+        const parsedCategory = cleanOgfCategory(candidate);
+        if (parsedCategory && !/^\d+$/.test(parsedCategory)) {
           currentCategory = parsedCategory;
+          if (!categoriesFoundSet.has(parsedCategory)) {
+            categoriesFoundSet.add(parsedCategory);
+            categoriesFound.push(parsedCategory);
+          }
+          break;
         }
       }
     }
@@ -1581,6 +1606,7 @@ export async function parseOgfXlsxFile(
     fractionalCount,
     formulaMismatchCount,
     totalsCheck,
+    categoriesFound,
   };
 }
 
@@ -1603,6 +1629,22 @@ export function formatOgfUploadReport(
       ? Math.max(0, Math.trunc(dbResult.uncategorized_count))
       : report.rows.filter((row) => !row.category || !row.category.trim()).length;
 
+  const categoriesList = Array.isArray(report.categoriesFound)
+    ? report.categoriesFound
+    : Array.from(
+        new Set(
+          report.rows
+            .map((row) => row.category?.trim() ?? '')
+            .filter((cat) => cat.length > 0),
+        ),
+      );
+  const shownCategories = categoriesList.slice(0, 10);
+  const restCategoriesCount = Math.max(0, categoriesList.length - shownCategories.length);
+  const categoriesSummaryLine =
+    categoriesList.length === 0
+      ? '• Категорий найдено: 0'
+      : `• Категорий найдено: ${categoriesList.length} (${shownCategories.join(', ')}${restCategoriesCount > 0 ? `, …и ещё ${restCategoriesCount}` : ''})`;
+
   let totalsLine: string;
   if (!report.totalsCheck.totalRowFound) {
     totalsLine = '⚠️ строка «Итого» в файле не найдена';
@@ -1622,6 +1664,7 @@ export function formatOgfUploadReport(
     `• Период: ${periodStr}`,
     `• Склад: ${report.warehouse}`,
     `• Позиций: ${report.itemsCount}`,
+    categoriesSummaryLine,
     `• Позиций без категории: ${uncategorizedCount}`,
     `• Пропущено нетоварных строк: ${report.skippedNonItemCount}`,
     `• С расходом: ${report.withExpenseCount}`,
