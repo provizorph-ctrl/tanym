@@ -1,4 +1,6 @@
+import { realpathSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { fileURLToPath } from 'node:url';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import botHandler from '../api/bot';
 import digestHandler from '../api/cron/digest';
@@ -183,13 +185,40 @@ export async function requestListener(
   }
 }
 
-// На Vercel экспортируем requestListener без вызова .listen(),
-// а при локальном запуске (npm run dev) слушаем порт 3000.
-if (!process.env.VERCEL && !process.env.NODE_TEST_CONTEXT) {
+/**
+ * Проверяет, запущен ли указанный модуль напрямую как CLI-скрипт (а не импортирован сборщиком или тестами).
+ */
+export function isExecutedDirectly(moduleUrl: string): boolean {
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Запускает локальный HTTP-сервер разработки на 127.0.0.1:PORT.
+ */
+export function startLocalServer(): http.Server {
   const server = http.createServer(requestListener);
   server.listen(PORT, HOST, () => {
     console.log(`Локальный сервер бота запущен на http://${HOST}:${PORT}`);
   });
+  return server;
+}
+
+// На Vercel экспортируем requestListener без вызова .listen(),
+// а при локальном запуске (npm run dev) слушаем порт 3000.
+if (
+  !process.env.VERCEL &&
+  !process.env.NODE_TEST_CONTEXT &&
+  isExecutedDirectly(import.meta.url)
+) {
+  startLocalServer();
 }
 
 export default requestListener;

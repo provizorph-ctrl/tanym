@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import {
   parseConfig,
@@ -18,7 +20,8 @@ import type { BotUser, BotUserStatus } from './db';
 import { createBot } from '../api/bot';
 import { createDigestHandler, parseLastSyncTimestamp, getStaleDays, runDigest } from '../api/cron/digest';
 import botHandler from '../api/bot';
-import requestListener from '../scripts/dev-server';
+import requestListener, { isExecutedDirectly } from '../scripts/dev-server';
+import rootServerHandler from '../server';
 import {
   formatStockUploadReport,
   parseStockFile,
@@ -5914,3 +5917,67 @@ test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagi
   assert.match(adminErrText, /Причина:/);
   assert.equal(adminErrText.includes(config.supabaseServiceRoleKey), false);
 });
+
+test('server.ts entrypoint exports requestListener and matches package.json/tsconfig.json', async () => {
+  assert.equal(rootServerHandler, requestListener);
+  assert.equal(
+    isExecutedDirectly(new URL('../server.ts', import.meta.url).href),
+    false,
+  );
+  assert.equal(
+    isExecutedDirectly(
+      new URL('../scripts/dev-server.ts', import.meta.url).href,
+    ),
+    false,
+  );
+
+  const pkg = JSON.parse(
+    readFileSync(resolve(process.cwd(), 'package.json'), 'utf8'),
+  ) as { main?: string };
+  assert.equal(pkg.main, 'server.ts');
+
+  const tsconfig = JSON.parse(
+    readFileSync(resolve(process.cwd(), 'tsconfig.json'), 'utf8'),
+  ) as { include?: string[] };
+  assert.ok(tsconfig.include?.includes('server.ts'));
+
+  const state: {
+    statusCode: number;
+    headers: Record<string, string>;
+    body: unknown;
+    writableEnded: boolean;
+  } = {
+    statusCode: 200,
+    headers: {},
+    body: undefined,
+    writableEnded: false,
+  };
+  const res = {
+    get statusCode() {
+      return state.statusCode;
+    },
+    set statusCode(code: number) {
+      state.statusCode = code;
+    },
+    get writableEnded() {
+      return state.writableEnded;
+    },
+    setHeader(name: string, value: string) {
+      state.headers[name.toLowerCase()] = value;
+    },
+    end(chunk?: unknown) {
+      if (typeof chunk === 'string') {
+        state.body = JSON.parse(chunk);
+      }
+      state.writableEnded = true;
+    },
+  } as unknown as Parameters<typeof rootServerHandler>[1];
+
+  await rootServerHandler(
+    { url: '/health', method: 'GET', headers: { host: 'localhost' } } as never,
+    res,
+  );
+  assert.equal(state.statusCode, 200);
+  assert.equal((state.body as { ok: boolean }).ok, true);
+});
+

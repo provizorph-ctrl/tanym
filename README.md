@@ -7,6 +7,7 @@
 - `api/bot.ts` — webhook Telegram (`/api/bot`) с проверкой `X-Telegram-Bot-Api-Secret-Token`, приёмом файлов `.csv`/`.json` (основная аптека) и `.xlsx` (отчёты ОГФ) от администраторов, ручным поиском, автоотправкой сводки ОГФ и командами `/expiring`, `/digest_test`, `/setdays`, `/ogf_days`, `/ogf_set`, `/ogf_params`, `/ogf_money_grant`, `/ogf_money_revoke`, `/ogf_summary`, `/ogf_subscribe`, `/ogf_unsubscribe`, `/ogf_reports`, `/ogf_delete`
 - `api/cron/digest.ts` — утренняя рассылка (`/api/cron/digest`) с проверкой `CRON_SECRET`, защитой от повторов (`meta.digest_last_date`), автоудалением заблокировавших бота (403), напоминанием админам при устаревании остатков и напоминанием при отсутствии свежих отчётов ОГФ (`meta.ogf_last_reminder_date`)
 - `scripts/setup-bot.ts` — скрипт автонастройки бота при сборке на Vercel (`postbuild`)
+- `server.ts` — корневая точка входа HTTP-сервера для сборки и запуска на Vercel (`"main": "server.ts"`)
 - `scripts/dev-server.ts` — единый HTTP-обработчик для Vercel и локального запуска
 - `lib/stockImport.ts` — разбор, определение кодировки (UTF-8/UTF-16/windows-1251), очистка и дедупликация остатков (CSV и JSON)
 - `lib/stockSearch.ts` — форматирование результатов поиска, пагинации, карточек препаратов и расчёт сроков годности (`Asia/Almaty`)
