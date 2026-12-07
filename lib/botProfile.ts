@@ -255,7 +255,7 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
 
   if (hasOgfAccess) {
     lines.push(
-      '• Склад ОГФ — кнопка «🏥 ОГФ» (аномалии, остаток ОГФ, статистика позиции и график по неделям).',
+      '• Склад ОГФ — кнопка «🏥 ОГФ» (аномалии, динамика и деньги ОГФ, остаток ОГФ, статистика позиции и отчёт Excel).',
       '• Сводка ОГФ — кнопка в меню ОГФ или команды /ogf_subscribe и /ogf_unsubscribe.',
     );
   }

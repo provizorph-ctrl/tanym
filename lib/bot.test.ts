@@ -2621,7 +2621,7 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
       telegram_id: number;
       last_query: string | null;
       last_page: number;
-      search_mode: 'main' | 'ogf' | 'ogf_stats';
+      search_mode: import('./db').UserSearchMode;
       ogf_last_query: string | null;
       ogf_last_page: number;
       ogf_stats_last_query: string | null;
@@ -3390,7 +3390,7 @@ test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Stat
       telegram_id: number;
       last_query: string | null;
       last_page: number;
-      search_mode: 'main' | 'ogf' | 'ogf_stats';
+      search_mode: import('./db').UserSearchMode;
       ogf_last_query: string | null;
       ogf_last_page: number;
       ogf_stats_last_query: string | null;
@@ -3622,12 +3622,12 @@ test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Stat
   assert.equal(lowDaysSetting, 15);
   assert.match(String(calls.at(-1)?.payload.text), /обновлён: 15 дн\./);
 
-  // 3. Кнопки разделов в разработке отвечают «Раздел в разработке»
+  // 3. Разделы руководства отвечают «Раздел доступен руководству» пользователю без ogf_money
   for (const [idx, stubCb] of (['ogf:menu:dynamics', 'ogf:menu:money', 'ogf:menu:excel'] as const).entries()) {
     calls.length = 0;
     await bot.handleUpdate(makeCallbackUpdate(804 + idx, 5001, stubCb));
     const ans = calls.find((c) => c.method === 'answerCallbackQuery')?.payload;
-    assert.equal(ans?.text, 'Раздел в разработке');
+    assert.equal(ans?.text, 'Раздел доступен руководству');
   }
 
   // 4. «Позиция ОГФ» (бывшая «Статистика»): режим ogf_stats, поиск нулевых остатков, пагинация, карточка с 8-недельным графиком и Excel
@@ -5980,4 +5980,650 @@ test('server.ts entrypoint exports requestListener and matches package.json/tsco
   assert.equal(state.statusCode, 200);
   assert.equal((state.body as { ok: boolean }).ok, true);
 });
+
+test('OGF Dynamics: 8 complete weeks, category filters, % change, <pre> bars and <3 complete weeks note', async () => {
+  const {
+    computeOgfDynamics,
+    formatOgfDynamicsView,
+    matchesOgfDynamicsCategory,
+  } = await import('./ogfFinance');
+  const { addDaysIso } = await import('./digest');
+
+  assert.equal(matchesOgfDynamicsCategory('Лекарства', 'drugs'), true);
+  assert.equal(matchesOgfDynamicsCategory('Медикаменты и р-ры', 'drugs'), true);
+  assert.equal(matchesOgfDynamicsCategory('ИМН', 'imn'), true);
+  assert.equal(matchesOgfDynamicsCategory('Изделия медназначения', 'imn'), true);
+  assert.equal(matchesOgfDynamicsCategory('Дезсредства', 'dis'), true);
+  assert.equal(matchesOgfDynamicsCategory('Дезинфицирующие р-ры', 'dis'), true);
+  assert.equal(matchesOgfDynamicsCategory('Лекарства', 'imn'), false);
+  assert.equal(matchesOgfDynamicsCategory(null, 'all'), true);
+
+  // 10 полных недель (берем последние 8, а 9-я даёт базу для %) + 1 неполная неделя (исключается)
+  const baseStart = '2026-09-28';
+  const weeks: import('./ogfAnomalies').OgfWeekEntry[] = [];
+  for (let w = 0; w < 10; w += 1) {
+    const ws = addDaysIso(baseStart, w * 7);
+    weeks.push(
+      {
+        week_start: ws,
+        covered_days: 7,
+        is_complete: true,
+        code: 'D1',
+        name: 'Цефтриаксон',
+        unit: 'фл',
+        category: 'Лекарства',
+        expense_qty: 100,
+        expense_sum: (w + 1) * 10_000,
+      },
+      {
+        week_start: ws,
+        covered_days: 7,
+        is_complete: true,
+        code: 'I1',
+        name: 'Шприц 5 мл',
+        unit: 'шт',
+        category: 'ИМН',
+        expense_qty: 200,
+        expense_sum: 5_000,
+      },
+      {
+        week_start: ws,
+        covered_days: 7,
+        is_complete: true,
+        code: 'S1',
+        name: 'Аламинол',
+        unit: 'л',
+        category: 'Дезсредства',
+        expense_qty: 5,
+        expense_sum: 2_000,
+      },
+    );
+  }
+  const incompleteWs = addDaysIso(baseStart, 10 * 7);
+  weeks.push({
+    week_start: incompleteWs,
+    covered_days: 3,
+    is_complete: false,
+    code: 'D1',
+    name: 'Цефтриаксон',
+    unit: 'фл',
+    category: 'Лекарства',
+    expense_qty: 999,
+    expense_sum: 999_000,
+  });
+
+  const allRes = computeOgfDynamics({ weeks, filter: 'all' });
+  assert.equal(allRes.totalCompleteWeeks, 10);
+  assert.equal(allRes.hasEnoughWeeks, true);
+  assert.equal(allRes.weeks.length, 8);
+  // Самая первая показанная неделя (индекс 2 из 0..9: 30000+5000+2000=37000) к 9-й с конца (20000+5000+2000=27000) -> +37%
+  assert.equal(allRes.weeks[0].expenseSum, 37_000);
+  assert.equal(allRes.weeks[0].changePct, 37);
+  assert.equal(allRes.weeks[7].expenseSum, 107_000);
+  assert.equal(allRes.maxWeek?.expenseSum, 107_000);
+  assert.equal(allRes.minWeek?.expenseSum, 37_000);
+
+  const drugsRes = computeOgfDynamics({ weeks, filter: 'drugs' });
+  assert.equal(drugsRes.weeks[0].expenseSum, 30_000);
+  assert.equal(drugsRes.weeks[7].expenseSum, 100_000);
+
+  const disRes = computeOgfDynamics({ weeks, filter: 'dis' });
+  assert.equal(disRes.averageSum, 2_000);
+  assert.equal(disRes.weeks[0].changePct, 0);
+
+  const view = formatOgfDynamicsView(drugsRes);
+  assert.match(view.text, /<pre>[\s\S]*█[\s\S]*<\/pre>/);
+  assert.match(view.text, /в учётных ценах/);
+  assert.match(view.text, /Среднее за 8 нед\./);
+  assert.match(view.text, /Самая дорогая:/);
+  assert.match(view.text, /Самая дешёвая:/);
+  const dynBtns = view.replyMarkup.inline_keyboard
+    .flat()
+    .map((b) => ('text' in b ? b.text : ''));
+  assert.ok(dynBtns.includes('✓ Лекарства'));
+
+  const fewRes = computeOgfDynamics({
+    weeks: weeks.slice(0, 6),
+    filter: 'all',
+  });
+  assert.equal(fewRes.totalCompleteWeeks, 2);
+  assert.equal(fewRes.hasEnoughWeeks, false);
+  const fewView = formatOgfDynamicsView(fewRes);
+  assert.match(fewView.text, /Загружено полных недель \(пн–вс\): <b>2<\/b>/);
+  assert.match(fewView.text, /минимум <b>3 полные недели<\/b>/);
+});
+
+test('OGF Money & ABC and custom period parser: boundaries, incomplete warning, ABC 80/95 and distinct units', async () => {
+  const {
+    computeOgfPeriodAnalytics,
+    formatOgfMoneyReportView,
+    parseCustomPeriodRu,
+    resolvePresetPeriodRange,
+  } = await import('./ogfFinance');
+
+  assert.deepEqual(parseCustomPeriodRu('01.11.2026 - 30.11.2026'), {
+    ok: true,
+    dateFrom: '2026-11-01',
+    dateTo: '2026-11-30',
+  });
+  assert.deepEqual(parseCustomPeriodRu('с 1.12.2026г. по 7.12.2026 г.'), {
+    ok: true,
+    dateFrom: '2026-12-01',
+    dateTo: '2026-12-07',
+  });
+  assert.equal(parseCustomPeriodRu('31.02.2026 - 05.03.2026').ok, false);
+  assert.equal(parseCustomPeriodRu('15.12.2026 - 01.12.2026').ok, false);
+  assert.equal(parseCustomPeriodRu('01.01.2025 - 31.12.2026').ok, false);
+
+  const reports = [
+    // Пред. период: 2026-11-23..2026-11-29 (отчёт 1)
+    { id: 1, date_from: '2026-11-23', date_to: '2026-11-29', warehouse: 'ОГФ', uploaded_at: '2026-11-30T08:00:00Z', items_count: 3 },
+    // Выбранный период: 2026-11-30..2026-12-06 (однодневные 30.11, 01.12 и 02.12 — покрытие 3 из 7 дн.)
+    { id: 2, date_from: '2026-11-30', date_to: '2026-11-30', warehouse: 'ОГФ', uploaded_at: '2026-11-30T18:00:00Z', items_count: 3 },
+    { id: 3, date_from: '2026-12-01', date_to: '2026-12-02', warehouse: 'ОГФ', uploaded_at: '2026-12-02T18:00:00Z', items_count: 3 },
+    // Отчёт пересекает границу выбранного периода -> должен быть исключён
+    { id: 4, date_from: '2026-12-05', date_to: '2026-12-08', warehouse: 'ОГФ', uploaded_at: '2026-12-08T18:00:00Z', items_count: 1 },
+  ];
+
+  const ledger: import('./ogfFinance').OgfFinanceLedgerInput[] = [
+    // Пред. период
+    { report_id: 1, code: 'A1', name: 'Альбумин 20%', unit: 'фл', category: 'Лекарства', mnn: 'Альбумин', expense_qty: 10, expense_sum: 200_000 },
+    { report_id: 1, code: 'B1', name: 'Системы ПР', unit: 'шт', category: 'ИМН', mnn: null, expense_qty: 100, expense_sum: 200_000 },
+    { report_id: 1, code: 'C1', name: 'Хлоргексидин', unit: 'фл', category: 'Дезсредства', mnn: 'Хлоргексидин', expense_qty: 50, expense_sum: 100_000 },
+    // Текущий период (A1=700_000 -> 70% = A; B1=200_000 -> 90% = B; C1=100_000 -> 100% = C)
+    { report_id: 2, code: 'A1', name: 'Альбумин 20%', unit: 'фл', category: 'Лекарства', mnn: 'Альбумин', expense_qty: 20, expense_sum: 400_000 },
+    { report_id: 3, code: 'A1', name: 'Альбумин 20%', unit: 'фл', category: 'Лекарства', mnn: 'Альбумин', expense_qty: 15, expense_sum: 300_000 },
+    { report_id: 2, code: 'B1', name: 'Системы ПР', unit: 'шт', category: 'ИМН', mnn: null, expense_qty: 100, expense_sum: 200_000 },
+    { report_id: 3, code: 'C1', name: 'Хлоргексидин', unit: 'фл', category: 'Дезсредства', mnn: 'Хлоргексидин', expense_qty: 25, expense_sum: 50_000 },
+    // Пересекающий отчёт — игнорируется
+    { report_id: 4, code: 'A1', name: 'Альбумин 20%', unit: 'фл', category: 'Лекарства', mnn: 'Альбумин', expense_qty: 99, expense_sum: 9_999_999 },
+  ];
+
+  const presetRange = resolvePresetPeriodRange({ preset: '1w', reports });
+  assert.deepEqual(presetRange, { dateFrom: '2026-11-23', dateTo: '2026-11-29' });
+
+  const analytics = computeOgfPeriodAnalytics({
+    dateFrom: '2026-11-30',
+    dateTo: '2026-12-06',
+    reports,
+    ledger,
+  });
+
+  assert.equal(analytics.periodDays, 7);
+  assert.equal(analytics.coveredDays, 3);
+  assert.equal(analytics.isIncomplete, true);
+  assert.equal(analytics.crossedCurReportsCount, 1);
+  assert.equal(analytics.totalExpenseSum, 950_000);
+  assert.equal(analytics.prevTotalExpenseSum, 500_000);
+  assert.equal(analytics.totalChangePct, 90);
+  assert.equal(analytics.items.find((i) => i.code === 'A1')?.abcClass, 'A');
+  assert.equal(analytics.items.find((i) => i.code === 'B1')?.abcClass, 'B');
+  assert.equal(analytics.items.find((i) => i.code === 'C1')?.abcClass, 'C');
+  assert.equal(analytics.topGrowth[0]?.code, 'A1');
+  assert.equal(analytics.topGrowth[0]?.diffSum, 500_000);
+  assert.equal(analytics.topDecline[0]?.code, 'C1');
+  assert.equal(analytics.topDecline[0]?.diffSum, -50_000);
+  // На листе «По дням» только однодневный 2026-11-30, а двухдневный 01.12–02.12 не попадает туда
+  assert.deepEqual(analytics.singleDayDates, ['2026-11-30']);
+
+  const moneyView = formatOgfMoneyReportView(analytics);
+  assert.match(moneyView.text, /Данные за 3 дн\. из 7/);
+  assert.match(moneyView.text, /в учётных ценах/);
+  assert.match(moneyView.text, /Группа <b>A<\/b>/);
+  assert.match(moneyView.text, /Топ-1 группы A/);
+  assert.match(moneyView.text, /Топ роста в деньгах/);
+  assert.match(moneyView.text, /Топ снижения в деньгах/);
+  assert.ok(moneyView.text.length <= 4096);
+});
+
+test('OGF 6-sheet Excel export: sheets, frozen row 1, numeric formats, dataBars, single-day filter, no unit mixing', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const { computeOgfPeriodAnalytics } = await import('./ogfFinance');
+  const { buildOgfAnalyticsExcelBuffer } = await import('./ogfExcel');
+
+  const reports = [
+    { id: 10, date_from: '2026-12-01', date_to: '2026-12-01', warehouse: 'Отделение ОГФ', uploaded_at: '2026-12-01T18:00:00Z', items_count: 2 },
+    { id: 11, date_from: '2026-12-02', date_to: '2026-12-03', warehouse: 'Отделение ОГФ', uploaded_at: '2026-12-03T18:00:00Z', items_count: 2 },
+  ];
+  const ledger: import('./ogfFinance').OgfFinanceLedgerInput[] = [
+    { report_id: 10, code: 'K1', name: 'Меропенем', unit: 'фл', category: 'Лекарства', mnn: 'Меропенем', expense_qty: 10, expense_sum: 50_000 },
+    { report_id: 10, code: 'K2', name: 'Перчатки', unit: 'уп', category: 'ИМН', mnn: null, expense_qty: 4, expense_sum: 12_000 },
+    { report_id: 11, code: 'K1', name: 'Меропенем', unit: 'фл', category: 'Лекарства', mnn: 'Меропенем', expense_qty: 20, expense_sum: 100_000 },
+    { report_id: 11, code: 'K2', name: 'Перчатки', unit: 'уп', category: 'ИМН', mnn: null, expense_qty: 6, expense_sum: 18_000 },
+  ];
+
+  const analytics = computeOgfPeriodAnalytics({
+    dateFrom: '2026-11-30',
+    dateTo: '2026-12-06',
+    reports,
+    ledger,
+  });
+
+  const { buffer, filename } = await buildOgfAnalyticsExcelBuffer({
+    analytics,
+    allReports: reports,
+    anomalies: [
+      {
+        anomaly_type: 'money_jump',
+        code: 'K1',
+        name: 'Меропенем',
+        unit: 'фл',
+        category: 'Лекарства',
+        week_start: '2026-11-30',
+        week_end: '2026-12-06',
+        report_date: null,
+        baseline_qty: 5,
+        current_qty: 30,
+        diff_qty: 25,
+        ratio: 6,
+        baseline_sum: 25_000,
+        current_sum: 150_000,
+        diff_sum: 125_000,
+        closing_qty: 15,
+        closing_sum: 75_000,
+        days_without_expense: null,
+        error_reason: null,
+      },
+    ],
+    analysisMeta: {
+      complete_weeks: 1,
+      covered_days: 3,
+      crossed_reports_count: 0,
+      max_date_to: '2026-12-03',
+      last_complete_week_start: null,
+      last_complete_week_end: null,
+      week_coverages: [],
+    },
+  });
+
+  assert.match(filename, /^ogf_report_2026-11-30_2026-12-06\.xlsx$/);
+
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(buffer.buffer as unknown as ArrayBuffer);
+
+  assert.deepEqual(
+    wb.worksheets.map((ws) => ws.name),
+    ['Сводка', 'По позициям', 'По неделям', 'По дням', 'Аномалии', 'Примечания'],
+  );
+
+  for (const ws of wb.worksheets) {
+    assert.equal(ws.views[0]?.state, 'frozen');
+    assert.equal(ws.views[0]?.ySplit, 1);
+  }
+
+  const wsItems = wb.getWorksheet('По позициям')!;
+  assert.equal(wsItems.getCell(2, 7).value, 150_000);
+  assert.equal(wsItems.getCell(2, 7).numFmt, '#,##0.00');
+  assert.equal(wsItems.getCell(2, 8).numFmt, '0.0%');
+  // Строка ИТОГО (4-я): колонка количества (6 и 10) остаётся пустой, чтобы не смешивать фл и уп
+  assert.equal(wsItems.getCell(4, 6).value, null);
+  assert.equal(wsItems.getCell(4, 10).value, null);
+  assert.equal(wsItems.getCell(4, 7).value, 180_000);
+  const cfs = (wsItems as unknown as { conditionalFormattings?: Array<{ rules: Array<{ type: string }> }> }).conditionalFormattings ?? [];
+  assert.ok(cfs.some((cf) => cf.rules.some((r) => r.type === 'dataBar')));
+
+  // Лист «По дням»: 4 базовые + 1 однодневный (01.12.2026) + 1 Итого = 6 колонок; многодневного 02.12–03.12 нет
+  const wsDays = wb.getWorksheet('По дням')!;
+  assert.equal(wsDays.columnCount, 6);
+  assert.match(String(wsDays.getCell(1, 5).value), /01\.12\.2026/);
+
+  const wsNotes = wb.getWorksheet('Примечания')!;
+  const notesText = wsNotes
+    .getSheetValues()
+    .flat()
+    .filter(Boolean)
+    .map(String)
+    .join('\n');
+  assert.match(notesText, /в учётных ценах/);
+  assert.match(notesText, /Данные за 3 дн\. из 7/);
+  assert.match(notesText, /Отчёт №10/);
+});
+
+test('Bot OGF flows for Dynamics, Money & ABC, Excel, custom period mode, ogf_money access & error safety', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const { addDaysIso } = await import('./digest');
+  const store = new InMemoryAccessStore();
+  store.users.set(5001, {
+    telegram_id: 5001,
+    first_name: 'Сотрудник',
+    username: 'staff',
+    status: 'approved',
+    ogf_access: true,
+    ogf_money: false,
+    ogf_subscribed: false,
+    created_at: '2026-12-01T00:00:00Z',
+    decided_at: '2026-12-01T00:00:00Z',
+    decided_by: 1001,
+    last_admin_notified_at: '2026-12-01T00:00:00Z',
+  });
+
+  const config = makeTestConfig({
+    adminIds: [1001],
+    supabaseServiceRoleKey: 'SECRET_KEY_MUST_NOT_LEAK',
+  });
+  const states = new Map<number, import('./db').UserSearchState>();
+  const mainQueries: string[] = [];
+  let simulateError = false;
+
+  const baseStart = '2026-10-05';
+  const reports: import('./db').OgfReportSummary[] = [];
+  const weekRows: import('./ogfAnomalies').OgfWeekEntry[] = [];
+  const ledgerRows: import('./ogfFinance').OgfFinanceLedgerInput[] = [];
+
+  for (let w = 0; w < 9; w += 1) {
+    const ws = addDaysIso(baseStart, w * 7);
+    const we = addDaysIso(ws, 6);
+    const repId = w + 1;
+    reports.push({
+      id: repId,
+      date_from: ws,
+      date_to: we,
+      warehouse: 'Отделение ОГФ',
+      uploaded_at: `${we}T18:00:00Z`,
+      items_count: 2,
+    });
+    weekRows.push(
+      {
+        week_start: ws,
+        covered_days: 7,
+        is_complete: true,
+        code: 'M1',
+        name: 'Цефтриаксон 1 г',
+        unit: 'фл',
+        category: 'Лекарства',
+        expense_qty: 100,
+        expense_sum: (w + 2) * 100_000,
+      },
+      {
+        week_start: ws,
+        covered_days: 7,
+        is_complete: true,
+        code: 'I1',
+        name: 'Шприц 10 мл',
+        unit: 'шт',
+        category: 'ИМН',
+        expense_qty: 500,
+        expense_sum: 25_000,
+      },
+    );
+    ledgerRows.push(
+      {
+        report_id: repId,
+        code: 'M1',
+        name: 'Цефтриаксон 1 г',
+        unit: 'фл',
+        category: 'Лекарства',
+        mnn: 'Цефтриаксон',
+        expense_qty: 100,
+        expense_sum: (w + 2) * 100_000,
+      },
+      {
+        report_id: repId,
+        code: 'I1',
+        name: 'Шприц 10 мл',
+        unit: 'шт',
+        category: 'ИМН',
+        mnn: null,
+        expense_qty: 500,
+        expense_sum: 25_000,
+      },
+    );
+  }
+  // Плюс один однодневный отчёт в последней неделе
+  reports.push({
+    id: 99,
+    date_from: '2026-12-06',
+    date_to: '2026-12-06',
+    warehouse: 'Отделение ОГФ',
+    uploaded_at: '2026-12-06T18:00:00Z',
+    items_count: 1,
+  });
+  ledgerRows.push({
+    report_id: 99,
+    code: 'M1',
+    name: 'Цефтриаксон 1 г',
+    unit: 'фл',
+    category: 'Лекарства',
+    mnn: 'Цефтриаксон',
+    expense_qty: 5,
+    expense_sum: 5_000,
+  });
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      search: {
+        async searchItems({ query }) {
+          mainQueries.push(query);
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardRows() {
+          return [];
+        },
+        async getUserState(id) {
+          return states.get(id) ?? null;
+        },
+        async saveUserState({ telegramId, lastQuery, lastPage }) {
+          const cur = states.get(telegramId) ?? {
+            telegram_id: telegramId,
+            last_query: null,
+            last_page: 1,
+            search_mode: 'main' as const,
+            ogf_last_query: null,
+            ogf_last_page: 1,
+            ogf_stats_last_query: null,
+            ogf_stats_last_page: 1,
+            updated_at: '2026-12-06T00:00:00Z',
+          };
+          cur.last_query = lastQuery;
+          cur.last_page = lastPage ?? 1;
+          cur.search_mode = 'main';
+          states.set(telegramId, cur);
+        },
+        async getLastSync() {
+          return null;
+        },
+        async getDigestDays() {
+          return 90;
+        },
+      },
+      ogf: {
+        async saveReport() {
+          throw new Error('unused');
+        },
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardEntry() {
+          return null;
+        },
+        async setSearchMode({ telegramId, mode }) {
+          const cur = states.get(telegramId) ?? {
+            telegram_id: telegramId,
+            last_query: null,
+            last_page: 1,
+            search_mode: mode,
+            ogf_last_query: null,
+            ogf_last_page: 1,
+            ogf_stats_last_query: null,
+            ogf_stats_last_page: 1,
+            updated_at: '2026-12-06T00:00:00Z',
+          };
+          cur.search_mode = mode;
+          states.set(telegramId, cur);
+        },
+        async saveOgfUserState() {},
+        async getLowDays() {
+          return 7;
+        },
+        async setLowDays() {},
+        async getConsumption() {
+          return [];
+        },
+        async listCategories() {
+          return ['Лекарства', 'ИМН'];
+        },
+        async getDaily() {
+          return [];
+        },
+        async searchAllItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getStatsItemMeta() {
+          return null;
+        },
+        async saveOgfStatsUserState() {},
+        async getWeeks() {
+          if (simulateError) {
+            throw new Error(`column fail https://example.supabase.co ${config.supabaseServiceRoleKey}`);
+          }
+          return weekRows;
+        },
+        async getAnalysisMeta() {
+          return {
+            complete_weeks: 9,
+            covered_days: 63,
+            crossed_reports_count: 0,
+            max_date_to: '2026-12-06',
+            last_complete_week_start: '2026-11-30',
+            last_complete_week_end: '2026-12-06',
+            week_coverages: [],
+          };
+        },
+        async getAnomalies() {
+          return [];
+        },
+        async listAllReports() {
+          if (simulateError) {
+            throw new Error('db fail');
+          }
+          return reports;
+        },
+        async getLedgerByReportIds(reportIds) {
+          const set = new Set(reportIds);
+          return ledgerRows.filter((r) => set.has(r.report_id));
+        },
+      },
+    },
+  );
+
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // 1. Пользователь 5001 с ogf_money = false получает «Раздел доступен руководству» на всех 3 разделах и под-callback'ах
+  for (const [idx, cb] of [
+    'ogf:menu:dynamics',
+    'ogf:menu:money',
+    'ogf:menu:excel',
+    'ogfd:cat:drugs',
+    'ogfm:p:1w',
+    'ogfe:p:custom',
+  ].entries()) {
+    calls.length = 0;
+    await bot.handleUpdate(makeCallbackUpdate(1100 + idx, 5001, cb));
+    const ans = calls.find((c) => c.method === 'answerCallbackQuery')?.payload;
+    assert.equal(ans?.text, 'Раздел доступен руководству');
+  }
+
+  // 2. Выдаём ogf_money пользователю 5001 -> открываются Динамика, Деньги и ABC, Excel
+  store.users.get(5001)!.ogf_money = true;
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1110, 5001, 'ogf:menu:dynamics'));
+  const dynAll = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(dynAll, /<pre>[\s\S]*█[\s\S]*<\/pre>/);
+  assert.match(dynAll, /в учётных ценах/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1111, 5001, 'ogfd:cat:drugs'));
+  const dynDrugs = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(dynDrugs, /<b>Лекарства<\/b>/);
+
+  // Деньги и ABC: пикер -> 1w -> произвольный (ошибка -> валидный период)
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1112, 5001, 'ogf:menu:money'));
+  assert.match(
+    String(calls.find((c) => c.method === 'editMessageText')?.payload.text),
+    /Выберите период анализа/,
+  );
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1113, 5001, 'ogfm:p:1w'));
+  const money1w = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(money1w, /Деньги и ABC \(ОГФ\)/);
+  assert.match(money1w, /Группа <b>A<\/b>/);
+  assert.match(money1w, /в учётных ценах/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1114, 5001, 'ogfm:p:custom'));
+  assert.equal(states.get(5001)?.search_mode, 'ogf_money_period');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(1115, 5001, 'неверный формат'));
+  assert.match(String(calls.at(-1)?.payload.text), /Не удалось распознать период/);
+  assert.equal(states.get(5001)?.search_mode, 'ogf_money_period');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(1116, 5001, '23.11.2026 - 06.12.2026'));
+  assert.equal(states.get(5001)?.search_mode, 'main');
+  assert.match(String(calls.at(-1)?.payload.text), /23\.11\.2026–06\.12\.2026/);
+
+  // Отчёт Excel: пресет 1w присылает документ с 6 листами, а кнопка «🔍 Поиск» сбрасывает произвольный ввод
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1117, 5001, 'ogfe:p:custom'));
+  assert.equal(states.get(5001)?.search_mode, 'ogf_excel_period');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(1118, 5001, KEYBOARD_BUTTONS.search));
+  assert.equal(states.get(5001)?.search_mode, 'main');
+  await bot.handleUpdate(makeMessageUpdate(1119, 5001, 'парацетамол'));
+  assert.deepEqual(mainQueries, ['парацетамол']);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1120, 1001, 'ogfe:p:1w'));
+  const docCall = calls.find((c) => c.method === 'sendDocument')?.payload.document as {
+    fileData: Uint8Array;
+  };
+  assert.ok(docCall);
+  const wbExcel = new ExcelJS.Workbook();
+  await wbExcel.xlsx.load(Buffer.from(docCall.fileData).buffer as unknown as ArrayBuffer);
+  assert.deepEqual(
+    wbExcel.worksheets.map((ws) => ws.name),
+    ['Сводка', 'По позициям', 'По неделям', 'По дням', 'Аномалии', 'Примечания'],
+  );
+
+  // 3. Обработка ошибок: пользователь с ogf_money видит нейтральный текст, админ — безопасную причину
+  simulateError = true;
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1121, 5001, 'ogf:menu:dynamics'));
+  assert.equal(
+    calls.find((c) => c.method === 'answerCallbackQuery')?.payload.text,
+    'Не удалось загрузить динамику ОГФ. Попробуйте позже.',
+  );
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(1122, 1001, 'ogf:menu:dynamics'));
+  const adminDynErr = String(
+    calls.find((c) => c.method === 'answerCallbackQuery')?.payload.text,
+  );
+  assert.match(adminDynErr, /Причина:/);
+  assert.equal(adminDynErr.includes(config.supabaseServiceRoleKey), false);
+});
+
 

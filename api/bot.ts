@@ -30,6 +30,7 @@ import {
   getOgfCardEntry,
   getOgfConsumption,
   getOgfDaily,
+  getOgfLedgerByReportIds,
   getOgfLowDays,
   getOgfParams,
   getOgfPreviousSingleDayHistory,
@@ -40,6 +41,7 @@ import {
   getSingleDayOgfReportByDate,
   getStockCardRows,
   getUserState,
+  listAllOgfReports,
   listOgfCategories,
   listOgfReports,
   listOgfSubscribers,
@@ -75,6 +77,7 @@ import {
   parseSetDaysArg,
 } from '../lib/digest';
 import {
+  buildOgfAnalyticsExcelBuffer,
   buildOgfItemExcelBuffer,
 } from '../lib/ogfExcel';
 import {
@@ -89,6 +92,19 @@ import {
   type OgfParams,
   type OgfWeekEntry,
 } from '../lib/ogfAnomalies';
+import {
+  computeOgfDynamics,
+  computeOgfPeriodAnalytics,
+  formatOgfDynamicsView,
+  formatOgfExcelPeriodPickerView,
+  formatOgfMoneyPeriodPickerView,
+  formatOgfMoneyReportView,
+  parseCustomPeriodRu,
+  resolvePresetPeriodRange,
+  type OgfDynamicsCategoryFilter,
+  type OgfFinanceLedgerInput,
+  type OgfPeriodPreset,
+} from '../lib/ogfFinance';
 import {
   countPeriodDaysInclusive,
   formatIsoDateRu,
@@ -246,6 +262,8 @@ export interface OgfBotStore {
   getAnomalies?(): Promise<OgfAnomalyRow[]>;
   getOgfParams?(): Promise<OgfParams>;
   setOgfParam?(key: OgfParamKey, value: number): Promise<void>;
+  listAllReports?(): Promise<OgfReportSummary[]>;
+  getLedgerByReportIds?(reportIds: number[]): Promise<OgfFinanceLedgerInput[]>;
   sleep?(ms: number): Promise<void>;
 }
 
@@ -316,6 +334,8 @@ const defaultOgfStore: OgfBotStore = {
   getAnomalies: () => getOgfAnomalies(),
   getOgfParams: () => getOgfParams(),
   setOgfParam: (key, value) => setOgfParam(key, value),
+  listAllReports: () => listAllOgfReports(),
+  getLedgerByReportIds: (reportIds) => getOgfLedgerByReportIds(reportIds),
 };
 
 /**
@@ -540,7 +560,7 @@ export function createBot(
   }
 
   /**
-   * Читает недельные расходы ОГФ за последние N недель с безопасной заглушкой в тестах.
+   * Читает недельные расходы ОГФ за последние N недель (0 = все) с безопасной заглушкой в тестах.
    */
   async function fetchOgfWeeks(weeks = 8): Promise<OgfWeekEntry[]> {
     if (ogfStore.getWeeks) {
@@ -550,6 +570,172 @@ export function createBot(
       return [];
     }
     return getOgfWeeks({ weeks });
+  }
+
+  /**
+   * Загружает все отчёты ОГФ с безопасным fallback для тестов.
+   */
+  async function fetchAllOgfReports(): Promise<OgfReportSummary[]> {
+    if (ogfStore.listAllReports) {
+      return ogfStore.listAllReports();
+    }
+    if (ogfStore.listReports) {
+      return ogfStore.listReports(200);
+    }
+    if (botDeps?.ogf) {
+      return [];
+    }
+    return listAllOgfReports();
+  }
+
+  /**
+   * Загружает строки ogf_ledger по списку ID отчётов с безопасным fallback для тестов.
+   */
+  async function fetchOgfLedgerByReportIds(
+    reportIds: number[],
+  ): Promise<OgfFinanceLedgerInput[]> {
+    if (ogfStore.getLedgerByReportIds) {
+      return ogfStore.getLedgerByReportIds(reportIds);
+    }
+    if (botDeps?.ogf) {
+      return [];
+    }
+    return getOgfLedgerByReportIds(reportIds);
+  }
+
+  /**
+   * Универсальная отправка или редактирование HTML-сообщения с инлайн-клавиатурой.
+   */
+  async function sendOrEditHtmlView(
+    ctx: Context,
+    view: { text: string; replyMarkup?: InlineKeyboard },
+    mode: 'edit' | 'reply',
+  ): Promise<void> {
+    if (mode === 'edit') {
+      try {
+        await ctx.editMessageText(view.text, {
+          parse_mode: 'HTML',
+          ...(view.replyMarkup ? { reply_markup: view.replyMarkup } : {}),
+        });
+      } catch (editError) {
+        const msg = editError instanceof Error ? editError.message : '';
+        if (!/message is not modified/i.test(msg)) {
+          await ctx.reply(view.text, {
+            parse_mode: 'HTML',
+            ...(view.replyMarkup ? { reply_markup: view.replyMarkup } : {}),
+          });
+        }
+      }
+      return;
+    }
+
+    await ctx.reply(view.text, {
+      parse_mode: 'HTML',
+      ...(view.replyMarkup ? { reply_markup: view.replyMarkup } : {}),
+    });
+  }
+
+  /**
+   * Готовит данные и аналитику за выбранный период [dateFrom..dateTo] и предшествующий равный период.
+   */
+  async function prepareOgfPeriodAnalytics(
+    dateFrom: string,
+    dateTo: string,
+  ) {
+    const periodDays = Math.max(1, countPeriodDaysInclusive(dateFrom, dateTo));
+    const prevTo = addDaysIso(dateFrom, -1);
+    const prevFrom = addDaysIso(dateFrom, -periodDays);
+
+    const allReports = await fetchAllOgfReports();
+    const relevantReportIds = allReports
+      .filter(
+        (r) =>
+          (r.date_from >= dateFrom && r.date_to <= dateTo) ||
+          (r.date_from >= prevFrom && r.date_to <= prevTo),
+      )
+      .map((r) => r.id);
+
+    const ledger = await fetchOgfLedgerByReportIds(relevantReportIds);
+    const analytics = computeOgfPeriodAnalytics({
+      dateFrom,
+      dateTo,
+      reports: allReports,
+      ledger,
+    });
+
+    return { analytics, allReports };
+  }
+
+  /**
+   * Отрисовывает экран раздела «📈 Динамика» для выбранного фильтра категории.
+   */
+  async function renderOgfDynamicsScreen(
+    ctx: Context,
+    filter: OgfDynamicsCategoryFilter,
+    mode: 'edit' | 'reply',
+  ): Promise<void> {
+    const [meta, weeks] = await Promise.all([
+      fetchOgfAnalysisMeta(),
+      fetchOgfWeeks(0),
+    ]);
+    const dynamics = computeOgfDynamics({
+      weeks,
+      weekCoverages: meta.week_coverages,
+      filter,
+    });
+    const view = formatOgfDynamicsView(dynamics);
+    await sendOrEditHtmlView(ctx, view, mode);
+    if (mode === 'edit') {
+      await ctx.answerCallbackQuery().catch(() => {});
+    }
+  }
+
+  /**
+   * Отрисовывает отчёт «💰 Деньги и ABC» за указанный интервал дат.
+   */
+  async function renderOgfMoneyReportScreen(
+    ctx: Context,
+    dateFrom: string,
+    dateTo: string,
+    mode: 'edit' | 'reply',
+  ): Promise<void> {
+    const { analytics } = await prepareOgfPeriodAnalytics(dateFrom, dateTo);
+    const view = formatOgfMoneyReportView(analytics);
+    await sendOrEditHtmlView(ctx, view, mode);
+    if (mode === 'edit') {
+      await ctx.answerCallbackQuery().catch(() => {});
+    }
+  }
+
+  /**
+   * Формирует и отправляет 6-листовой Excel-файл ОГФ за указанный интервал дат.
+   */
+  async function sendOgfExcelReportDocument(
+    ctx: Context,
+    dateFrom: string,
+    dateTo: string,
+    kind: 'callback' | 'reply',
+  ): Promise<void> {
+    const [{ analytics, allReports }, anomalies, analysisMeta] =
+      await Promise.all([
+        prepareOgfPeriodAnalytics(dateFrom, dateTo),
+        fetchOgfAnomalies(),
+        fetchOgfAnalysisMeta(),
+      ]);
+
+    const { buffer, filename } = await buildOgfAnalyticsExcelBuffer({
+      analytics,
+      allReports,
+      anomalies,
+      analysisMeta,
+    });
+
+    if (kind === 'callback') {
+      await ctx
+        .answerCallbackQuery({ text: 'Формирую отчёт Excel...' })
+        .catch(() => {});
+    }
+    await ctx.replyWithDocument(new InputFile(buffer, filename));
   }
 
   /**
@@ -731,7 +917,9 @@ export function createBot(
             .catch(() => null);
           if (
             currentState?.search_mode === 'ogf' ||
-            currentState?.search_mode === 'ogf_stats'
+            currentState?.search_mode === 'ogf_stats' ||
+            currentState?.search_mode === 'ogf_money_period' ||
+            currentState?.search_mode === 'ogf_excel_period'
           ) {
             await ogfStore
               .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
@@ -1909,16 +2097,66 @@ export function createBot(
       const section = ctx.match[1];
 
       if (section === 'dynamics' || section === 'money' || section === 'excel') {
-        await ctx
-          .answerCallbackQuery({
-            text: 'Раздел в разработке',
-            show_alert: true,
-          })
-          .catch(() => {});
+        if (!(await checkUserOgfMoney(ctx))) {
+          await ctx
+            .answerCallbackQuery({
+              text: 'Раздел доступен руководству',
+              show_alert: true,
+            })
+            .catch(() => {});
+          return;
+        }
+
+        if (section === 'dynamics') {
+          try {
+            await renderOgfDynamicsScreen(ctx, 'all', 'edit');
+          } catch (error) {
+            await handleOgfError(
+              ctx,
+              'Ошибка раздела ОГФ «Динамика» (ogf:menu:dynamics):',
+              error,
+              'Не удалось загрузить динамику ОГФ. Попробуйте позже.',
+              'callback',
+            );
+          }
+          return;
+        }
+
+        if (section === 'money') {
+          try {
+            await sendOrEditHtmlView(ctx, formatOgfMoneyPeriodPickerView(), 'edit');
+            await ctx.answerCallbackQuery().catch(() => {});
+          } catch (error) {
+            await handleOgfError(
+              ctx,
+              'Ошибка открытия раздела «Деньги и ABC» (ogf:menu:money):',
+              error,
+              'Не удалось открыть раздел «Деньги и ABC». Попробуйте позже.',
+              'callback',
+            );
+          }
+          return;
+        }
+
+        try {
+          await sendOrEditHtmlView(ctx, formatOgfExcelPeriodPickerView(), 'edit');
+          await ctx.answerCallbackQuery().catch(() => {});
+        } catch (error) {
+          await handleOgfError(
+            ctx,
+            'Ошибка открытия раздела «Отчёт Excel» (ogf:menu:excel):',
+            error,
+            'Не удалось открыть раздел «Отчёт Excel». Попробуйте позже.',
+            'callback',
+          );
+        }
         return;
       }
 
       if (section === 'home') {
+        await ogfStore
+          .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
+          .catch(() => {});
         const isOgfSubscribed = await getOgfSubscribedStatus(ctx.from.id);
         const homeText = '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:';
         const markup = createOgfMenuInlineKeyboard(isOgfSubscribed);
@@ -2058,6 +2296,209 @@ export function createBot(
       }
     },
   );
+
+  // Переключение категорий в разделе «📈 Динамика»: ogfd:cat:(all|drugs|imn|dis)
+  bot.callbackQuery(/^ogfd:cat:(all|drugs|imn|dis)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+    if (!(await checkUserOgfMoney(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'Раздел доступен руководству',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const filter = ctx.match[1] as OgfDynamicsCategoryFilter;
+    try {
+      await renderOgfDynamicsScreen(ctx, filter, 'edit');
+    } catch (error) {
+      await handleOgfError(
+        ctx,
+        'Ошибка переключения категории «Динамика» (ogfd:cat:):',
+        error,
+        'Не удалось загрузить динамику ОГФ. Попробуйте позже.',
+        'callback',
+      );
+    }
+  });
+
+  // Выбор периода для «💰 Деньги и ABC»: ogfm:p:(1w|4w|8w|custom)
+  bot.callbackQuery(/^ogfm:p:(1w|4w|8w|custom)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+    if (!(await checkUserOgfMoney(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'Раздел доступен руководству',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const choice = ctx.match[1];
+    if (choice === 'custom') {
+      try {
+        await ogfStore.setSearchMode({
+          telegramId: ctx.from.id,
+          mode: 'ogf_money_period',
+        });
+        await ctx.answerCallbackQuery().catch(() => {});
+        await ctx.reply(
+          '💰 <b>Произвольный период для «Деньги и ABC»</b>\nВведите период в формате <code>ДД.ММ.ГГГГ - ДД.ММ.ГГГГ</code>\nПример: <code>01.11.2026 - 30.11.2026</code>\n\nДля возврата в обычный поиск нажмите «🔍 Поиск».',
+          { parse_mode: 'HTML' },
+        );
+      } catch (error) {
+        await handleOgfError(
+          ctx,
+          'Ошибка включения ввода периода «Деньги и ABC» (ogfm:p:custom):',
+          error,
+          'Не удалось включить ввод периода. Попробуйте позже.',
+          'callback',
+        );
+      }
+      return;
+    }
+
+    const preset = choice as OgfPeriodPreset;
+    try {
+      const [allReports, analysisMeta] = await Promise.all([
+        fetchAllOgfReports(),
+        fetchOgfAnalysisMeta(),
+      ]);
+      const range = resolvePresetPeriodRange({
+        preset,
+        reports: allReports,
+        analysisMeta,
+      });
+      if (!range) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Загруженных отчётов ОГФ пока нет.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+      await renderOgfMoneyReportScreen(ctx, range.dateFrom, range.dateTo, 'edit');
+    } catch (error) {
+      await handleOgfError(
+        ctx,
+        'Ошибка формирования отчёта «Деньги и ABC» (ogfm:p:):',
+        error,
+        'Не удалось рассчитать отчёт «Деньги и ABC». Попробуйте позже.',
+        'callback',
+      );
+    }
+  });
+
+  // Выбор периода для «📄 Отчёт Excel»: ogfe:p:(1w|4w|8w|custom)
+  bot.callbackQuery(/^ogfe:p:(1w|4w|8w|custom)$/, async (ctx) => {
+    if (!ctx.from) {
+      return;
+    }
+    if (!(await checkUserOgfAccess(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'У вас нет доступа к разделу ОГФ.',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+    if (!(await checkUserOgfMoney(ctx))) {
+      await ctx
+        .answerCallbackQuery({
+          text: 'Раздел доступен руководству',
+          show_alert: true,
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const choice = ctx.match[1];
+    if (choice === 'custom') {
+      try {
+        await ogfStore.setSearchMode({
+          telegramId: ctx.from.id,
+          mode: 'ogf_excel_period',
+        });
+        await ctx.answerCallbackQuery().catch(() => {});
+        await ctx.reply(
+          '📄 <b>Произвольный период для «Отчёт Excel»</b>\nВведите период в формате <code>ДД.ММ.ГГГГ - ДД.ММ.ГГГГ</code>\nПример: <code>01.11.2026 - 30.11.2026</code>\n\nДля возврата в обычный поиск нажмите «🔍 Поиск».',
+          { parse_mode: 'HTML' },
+        );
+      } catch (error) {
+        await handleOgfError(
+          ctx,
+          'Ошибка включения ввода периода «Отчёт Excel» (ogfe:p:custom):',
+          error,
+          'Не удалось включить ввод периода. Попробуйте позже.',
+          'callback',
+        );
+      }
+      return;
+    }
+
+    const preset = choice as OgfPeriodPreset;
+    try {
+      const [allReports, analysisMeta] = await Promise.all([
+        fetchAllOgfReports(),
+        fetchOgfAnalysisMeta(),
+      ]);
+      const range = resolvePresetPeriodRange({
+        preset,
+        reports: allReports,
+        analysisMeta,
+      });
+      if (!range) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Загруженных отчётов ОГФ пока нет.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+      await sendOgfExcelReportDocument(
+        ctx,
+        range.dateFrom,
+        range.dateTo,
+        'callback',
+      );
+    } catch (error) {
+      await handleOgfError(
+        ctx,
+        'Ошибка формирования 6-листового Excel-отчёта ОГФ (ogfe:p:):',
+        error,
+        'Не удалось сформировать Excel-отчёт ОГФ. Попробуйте позже.',
+        'callback',
+      );
+    }
+  });
 
   // Пагинация и переключение разделов экрана «🚨 Аномалии»: ogfa:overview | ogfa:sec:<type>:<page>
   bot.callbackQuery(
@@ -2545,17 +2986,72 @@ export function createBot(
       return;
     }
 
+    // Проверяем активный режим пользователя (произвольный период, ОГФ или основной склад)
+    const currentState = await searchStore
+      .getUserState(ctx.from.id)
+      .catch(() => null);
+
+    if (
+      currentState?.search_mode === 'ogf_money_period' ||
+      currentState?.search_mode === 'ogf_excel_period'
+    ) {
+      const canSeeMoney = await checkUserOgfMoney(ctx);
+      if (!canSeeMoney) {
+        await ogfStore
+          .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
+          .catch(() => {});
+        await ctx.reply('Раздел доступен руководству');
+        return;
+      }
+
+      const parsed = parseCustomPeriodRu(query);
+      if (!parsed.ok) {
+        await ctx.reply(parsed.error, { parse_mode: 'HTML' });
+        return;
+      }
+
+      const isExcelMode = currentState.search_mode === 'ogf_excel_period';
+      try {
+        await ogfStore
+          .setSearchMode({ telegramId: ctx.from.id, mode: 'main' })
+          .catch(() => {});
+        if (isExcelMode) {
+          await sendOgfExcelReportDocument(
+            ctx,
+            parsed.dateFrom,
+            parsed.dateTo,
+            'reply',
+          );
+        } else {
+          await renderOgfMoneyReportScreen(
+            ctx,
+            parsed.dateFrom,
+            parsed.dateTo,
+            'reply',
+          );
+        }
+      } catch (error) {
+        await handleOgfError(
+          ctx,
+          isExcelMode
+            ? 'Ошибка формирования Excel-отчёта ОГФ за произвольный период:'
+            : 'Ошибка формирования отчёта «Деньги и ABC» за произвольный период:',
+          error,
+          isExcelMode
+            ? 'Не удалось сформировать Excel-отчёт ОГФ. Попробуйте позже.'
+            : 'Не удалось рассчитать отчёт «Деньги и ABC». Попробуйте позже.',
+          'reply',
+        );
+      }
+      return;
+    }
+
     if (query.length < 2) {
       await ctx.reply(
         'Запрос слишком короткий. Введите минимум 2 символа: название препарата, номер серии или код.',
       );
       return;
     }
-
-    // Проверяем активный режим поиска (основной склад или склад ОГФ)
-    const currentState = await searchStore
-      .getUserState(ctx.from.id)
-      .catch(() => null);
 
     if (currentState?.search_mode === 'ogf') {
       const canUseOgf = await checkUserOgfAccess(ctx);

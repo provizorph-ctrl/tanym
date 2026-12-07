@@ -387,6 +387,9 @@ export function registerAccessControl(
         const isOgfCallback =
           callbackData.startsWith('ogf:') ||
           callbackData.startsWith('ogfa:') ||
+          callbackData.startsWith('ogfd:') ||
+          callbackData.startsWith('ogfm:') ||
+          callbackData.startsWith('ogfe:') ||
           callbackData.startsWith('ogfp:') ||
           callbackData.startsWith('ogfi:') ||
           callbackData.startsWith('ogft:') ||

@@ -30,6 +30,7 @@ import {
   type OgfWeekCoverage,
   type OgfWeekEntry,
 } from './ogfAnomalies';
+import type { OgfFinanceLedgerInput } from './ogfFinance';
 import type { StockRowInput } from './stockImport';
 
 /**
@@ -133,9 +134,15 @@ export interface StockSeriesEntry {
 }
 
 /**
- * Активный режим текстового поиска пользователя (основной склад, остатки ОГФ или статистика ОГФ).
+ * Активный режим текстового ввода пользователя: основной склад, остатки ОГФ, статистика ОГФ
+ * или ввод произвольного периода для «Деньги и ABC» / «Отчёт Excel».
  */
-export type UserSearchMode = 'main' | 'ogf' | 'ogf_stats';
+export type UserSearchMode =
+  | 'main'
+  | 'ogf'
+  | 'ogf_stats'
+  | 'ogf_money_period'
+  | 'ogf_excel_period';
 
 /**
  * Состояние последнего поиска пользователя в таблице user_state.
@@ -709,6 +716,10 @@ export async function getUserState(
     searchMode = 'ogf';
   } else if (row.search_mode === 'ogf_stats') {
     searchMode = 'ogf_stats';
+  } else if (row.search_mode === 'ogf_money_period') {
+    searchMode = 'ogf_money_period';
+  } else if (row.search_mode === 'ogf_excel_period') {
+    searchMode = 'ogf_excel_period';
   }
 
   return {
@@ -2225,6 +2236,138 @@ export async function setOgfParam(
 ): Promise<void> {
   await setMetaValue(key, String(value), db);
 }
+
+/**
+ * Загружает полный список отчётов ОГФ из ogf_reports с пагинацией.
+ */
+export async function listAllOgfReports(
+  db: SupabaseClient = getDb(),
+): Promise<OgfReportSummary[]> {
+  const batchSize = 1000;
+  const result: OgfReportSummary[] = [];
+  const seenIds = new Set<number>();
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .from('ogf_reports')
+      .select('id, date_from, date_to, warehouse, uploaded_at, items_count')
+      .order('date_to', { ascending: false })
+      .order('date_from', { ascending: false })
+      .order('id', { ascending: false })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка чтения всех отчётов ogf_reports', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      const id = Number(row.id) || 0;
+      if (!id || seenIds.has(id)) {
+        continue;
+      }
+      seenIds.add(id);
+      result.push({
+        id,
+        date_from: String(row.date_from ?? ''),
+        date_to: String(row.date_to ?? ''),
+        warehouse: String(row.warehouse ?? ''),
+        uploaded_at: String(row.uploaded_at ?? ''),
+        items_count: Number(row.items_count) || 0,
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return result;
+}
+
+/**
+ * Загружает строки ogf_ledger по списку ID отчётов без обращения к несуществующей колонке id
+ * (сортировка и дедупликация строго по составному ключу report_id + code).
+ */
+export async function getOgfLedgerByReportIds(
+  reportIds: number[],
+  db: SupabaseClient = getDb(),
+): Promise<OgfFinanceLedgerInput[]> {
+  const cleanIds = Array.from(
+    new Set(reportIds.filter((id) => Number.isSafeInteger(id) && id > 0)),
+  ).sort((a, b) => a - b);
+
+  if (cleanIds.length === 0) {
+    return [];
+  }
+
+  const reportChunkSize = 50;
+  const pageBatchSize = 1000;
+  const rows: OgfFinanceLedgerInput[] = [];
+  const seenKeys = new Set<string>();
+
+  for (let i = 0; i < cleanIds.length; i += reportChunkSize) {
+    const chunkIds = cleanIds.slice(i, i + reportChunkSize);
+    let offset = 0;
+
+    while (true) {
+      // В таблице ogf_ledger составной ключ (report_id, code), колонки id нет.
+      const { data, error } = await db
+        .from('ogf_ledger')
+        .select(
+          'report_id, code, name, unit, category, mnn, expense_qty, expense_sum, closing_qty, closing_sum',
+        )
+        .in('report_id', chunkIds)
+        .order('report_id', { ascending: true })
+        .order('code', { ascending: true })
+        .range(offset, offset + pageBatchSize - 1);
+
+      if (error) {
+        throw formatDbError(
+          'Ошибка чтения строк ogf_ledger для финансовой аналитики',
+          error,
+        );
+      }
+
+      const batch = (data ?? []) as Array<Record<string, unknown>>;
+      for (const r of batch) {
+        const repId = Number(r.report_id) || 0;
+        const code = String(r.code ?? '');
+        if (!repId || !code) {
+          continue;
+        }
+        const key = `${repId}:${code}`;
+        if (seenKeys.has(key)) {
+          continue;
+        }
+        seenKeys.add(key);
+
+        rows.push({
+          report_id: repId,
+          code,
+          name: String(r.name ?? ''),
+          unit: String(r.unit ?? ''),
+          category: r.category ? String(r.category) : null,
+          mnn: r.mnn ? String(r.mnn) : null,
+          expense_qty: Number(r.expense_qty) || 0,
+          expense_sum: Number(r.expense_sum) || 0,
+          closing_qty: Number(r.closing_qty) || 0,
+          closing_sum: Number(r.closing_sum) || 0,
+        });
+      }
+
+      if (batch.length < pageBatchSize) {
+        break;
+      }
+      offset += pageBatchSize;
+    }
+  }
+
+  return rows;
+}
+
 
 
 
