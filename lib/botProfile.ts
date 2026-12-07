@@ -67,6 +67,10 @@ export const ADMIN_EXTRA_COMMANDS: readonly BotCommand[] = [
   { command: 'digest_test', description: 'Тест утренней рассылки для админа' },
   { command: 'ogf_grant', description: 'Выдать доступ к ОГФ по ID' },
   { command: 'ogf_revoke', description: 'Отозвать доступ к ОГФ по ID' },
+  { command: 'ogf_money_grant', description: 'Открыть денежные суммы ОГФ по ID' },
+  { command: 'ogf_money_revoke', description: 'Скрыть денежные суммы ОГФ по ID' },
+  { command: 'ogf_set', description: 'Изменить параметр аномалий ОГФ' },
+  { command: 'ogf_params', description: 'Показать параметры аномалий ОГФ' },
   { command: 'ogf_days', description: 'Порог «Скоро закончится» ОГФ (1–90 дн.)' },
   { command: 'ogf_summary', description: 'Сводка ОГФ за дату или последняя' },
   { command: 'ogf_reports', description: 'Список загруженных отчётов ОГФ' },
@@ -189,7 +193,7 @@ export function createMainKeyboard(includeOgf = false): Keyboard {
 }
 
 /**
- * Создаёт инлайн-меню раздела «🏥 ОГФ» с кнопкой переключения подписки на сводку ОГФ.
+ * Создаёт обновлённое инлайн-меню раздела «🏥 ОГФ» вокруг аномалий и анализа расхода.
  */
 export function createOgfMenuInlineKeyboard(
   isOgfSubscribed = false,
@@ -198,11 +202,14 @@ export function createOgfMenuInlineKeyboard(
     ? '🔔 Сводка ОГФ: вкл'
     : '🔔 Сводка ОГФ: выкл';
   return new InlineKeyboard()
-    .text('🔍 Остаток ОГФ', 'ogf:menu:search')
-    .text('📉 Скоро закончится', 'ogf:menu:low')
+    .text('🚨 Аномалии', 'ogf:menu:anomalies')
+    .text('📈 Динамика', 'ogf:menu:dynamics')
     .row()
-    .text('📈 Топ расходов', 'ogf:menu:top')
-    .text('📊 Статистика', 'ogf:menu:stats')
+    .text('💰 Деньги и ABC', 'ogf:menu:money')
+    .text('📄 Отчёт Excel', 'ogf:menu:excel')
+    .row()
+    .text('🔍 Остаток ОГФ', 'ogf:menu:search')
+    .text('📊 Позиция', 'ogf:menu:stats')
     .row()
     .text(subLabel, 'ogf:menu:sub');
 }
@@ -248,7 +255,7 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
 
   if (hasOgfAccess) {
     lines.push(
-      '• Склад ОГФ — кнопка «🏥 ОГФ» (остатки, топ расходов, скоро закончится, статистика и Excel).',
+      '• Склад ОГФ — кнопка «🏥 ОГФ» (аномалии, остаток ОГФ, статистика позиции и график по неделям).',
       '• Сводка ОГФ — кнопка в меню ОГФ или команды /ogf_subscribe и /ogf_unsubscribe.',
     );
   }
@@ -263,6 +270,10 @@ export function buildHelpText(isAdmin: boolean, hasOgfAccess = isAdmin): string 
       '• /unblock ID — разблокировать и одобрить пользователя по Telegram ID',
       '• /ogf_grant ID — выдать доступ к модулю ОГФ',
       '• /ogf_revoke ID — отозвать доступ к модулю ОГФ',
+      '• /ogf_money_grant ID — открыть денежные суммы ОГФ пользователю',
+      '• /ogf_money_revoke ID — скрыть денежные суммы ОГФ у пользователя',
+      '• /ogf_params — показать пороги аномалий ОГФ',
+      '• /ogf_set параметр значение — изменить порог аномалий ОГФ',
       '• /ogf_days N — задать порог «Скоро закончится» ОГФ (от 1 до 90 дней)',
       '• /ogf_summary [ДД.ММ.ГГГГ] — сводка ОГФ за дату или по последнему отчёту',
       '• /ogf_reports — список загруженных отчётов ОГФ',

@@ -14,6 +14,7 @@ import {
   listUsersByStatus,
   setUserDecision,
   setUserOgfAccess,
+  setUserOgfMoney,
   undoStock,
   updateLastAdminNotifiedAt,
   upsertUserStatus,
@@ -57,6 +58,10 @@ export interface AccessStore {
     telegramId: number;
     ogfAccess: boolean;
   }): Promise<BotUser | null>;
+  setUserOgfMoney?(params: {
+    telegramId: number;
+    ogfMoney: boolean;
+  }): Promise<BotUser | null>;
   listUsersByStatus(status: BotUserStatus, limit?: number): Promise<BotUser[]>;
 }
 
@@ -81,6 +86,7 @@ const defaultStore: AccessStore = {
   setUserDecision: (params) => setUserDecision(params),
   upsertUserStatus: (params) => upsertUserStatus(params),
   setUserOgfAccess: (params) => setUserOgfAccess(params),
+  setUserOgfMoney: (params) => setUserOgfMoney(params),
   listUsersByStatus: (status, limit) => listUsersByStatus(status, limit),
 };
 
@@ -98,6 +104,24 @@ export async function hasOgfAccess(
   }
   const user = await store.getBotUser(telegramId);
   return Boolean(user && user.status === 'approved' && user.ogf_access);
+}
+
+/**
+ * Проверяет, имеет ли пользователь доступ к денежным суммам ОГФ
+ * (администраторы из ADMIN_IDS всегда, остальные — при status === 'approved', ogf_access и ogf_money === true).
+ */
+export async function hasOgfMoneyAccess(
+  telegramId: number,
+  config: AppConfig,
+  store: Pick<AccessStore, 'getBotUser'>,
+): Promise<boolean> {
+  if (config.adminIdSet.has(telegramId)) {
+    return true;
+  }
+  const user = await store.getBotUser(telegramId);
+  return Boolean(
+    user && user.status === 'approved' && user.ogf_access && user.ogf_money,
+  );
 }
 
 /**
@@ -362,6 +386,7 @@ export function registerAccessControl(
         // Инлайн-кнопки модуля ОГФ доступны только пользователям с ogf_access = true
         const isOgfCallback =
           callbackData.startsWith('ogf:') ||
+          callbackData.startsWith('ogfa:') ||
           callbackData.startsWith('ogfp:') ||
           callbackData.startsWith('ogfi:') ||
           callbackData.startsWith('ogft:') ||
@@ -795,6 +820,124 @@ export function registerAccessControl(
       });
 
     await ctx.reply(`Доступ к модулю ОГФ у пользователя ${targetId} отозван.`);
+  });
+
+  bot.command('ogf_money_grant', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const targetId = parseCommandTargetId(ctx.message?.text);
+    if (!targetId) {
+      await ctx.reply(
+        'Укажите корректный Telegram ID. Пример: /ogf_money_grant 123456789',
+      );
+      return;
+    }
+
+    if (config.adminIdSet.has(targetId)) {
+      await ctx.reply(
+        'Администратор из ADMIN_IDS уже имеет доступ к денежным суммам ОГФ.',
+      );
+      return;
+    }
+
+    try {
+      const targetUser = await store.getBotUser(targetId);
+      if (!targetUser) {
+        await ctx.reply(
+          `Пользователь ${targetId} не найден. Сначала он должен запустить бота (/start).`,
+        );
+        return;
+      }
+
+      if (targetUser.status === 'blocked') {
+        await ctx.reply(
+          `Пользователь ${targetId} заблокирован. Сначала разблокируйте его командой /unblock ${targetId}.`,
+        );
+        return;
+      }
+
+      if (targetUser.status !== 'approved') {
+        await ctx.reply(
+          `Пользователь ${targetId} ещё не одобрен. Сначала одобрите заявку на доступ.`,
+        );
+        return;
+      }
+
+      if (store.setUserOgfMoney) {
+        await store.setUserOgfMoney({ telegramId: targetId, ogfMoney: true });
+      } else {
+        await setUserOgfMoney({ telegramId: targetId, ogfMoney: true });
+      }
+
+      const accessHint = targetUser.ogf_access
+        ? ''
+        : `\nПримечание: для открытия меню ОГФ также выдайте общий доступ командой /ogf_grant ${targetId}.`;
+      await ctx.reply(
+        `Доступ к денежным суммам ОГФ выдан пользователю ${targetId}.${accessHint}`,
+      );
+    } catch (error) {
+      console.error('Ошибка выдачи доступа ogf_money (/ogf_money_grant):', error);
+      const safeDetail = formatSafeDbErrorForAdmin(error, [
+        config.botToken,
+        config.supabaseServiceRoleKey,
+        config.telegramWebhookSecret,
+        config.cronSecret,
+      ]);
+      await ctx.reply(
+        `Не удалось выдать доступ к денежным суммам ОГФ.\n\n${safeDetail}`,
+      );
+    }
+  });
+
+  bot.command('ogf_money_revoke', async (ctx) => {
+    if (!(await ensureAdmin(ctx)) || !ctx.from) {
+      return;
+    }
+
+    const config = resolveConfig();
+    const targetId = parseCommandTargetId(ctx.message?.text);
+    if (!targetId) {
+      await ctx.reply(
+        'Укажите корректный Telegram ID. Пример: /ogf_money_revoke 123456789',
+      );
+      return;
+    }
+
+    if (config.adminIdSet.has(targetId)) {
+      await ctx.reply(
+        'Нельзя отозвать доступ к денежным суммам у администратора из ADMIN_IDS.',
+      );
+      return;
+    }
+
+    try {
+      const updated = store.setUserOgfMoney
+        ? await store.setUserOgfMoney({ telegramId: targetId, ogfMoney: false })
+        : await setUserOgfMoney({ telegramId: targetId, ogfMoney: false });
+
+      if (!updated) {
+        await ctx.reply(`Пользователь ${targetId} не найден в базе.`);
+        return;
+      }
+
+      await ctx.reply(
+        `Доступ к денежным суммам ОГФ у пользователя ${targetId} отозван.`,
+      );
+    } catch (error) {
+      console.error('Ошибка отзыва доступа ogf_money (/ogf_money_revoke):', error);
+      const safeDetail = formatSafeDbErrorForAdmin(error, [
+        config.botToken,
+        config.supabaseServiceRoleKey,
+        config.telegramWebhookSecret,
+        config.cronSecret,
+      ]);
+      await ctx.reply(
+        `Не удалось отозвать доступ к денежным суммам ОГФ.\n\n${safeDetail}`,
+      );
+    }
   });
 
   bot.command('refresh', async (ctx) => {

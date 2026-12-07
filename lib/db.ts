@@ -18,6 +18,18 @@ import type {
   OgfPreviousExpenseHistory,
   OgfSummaryReportRow,
 } from './ogfSummary';
+import {
+  DEFAULT_OGF_PARAMS,
+  OGF_PARAM_DEFS,
+  OGF_PARAM_KEYS,
+  type OgfAnalysisMeta,
+  type OgfAnomalyRow,
+  type OgfAnomalyType,
+  type OgfParamKey,
+  type OgfParams,
+  type OgfWeekCoverage,
+  type OgfWeekEntry,
+} from './ogfAnomalies';
 import type { StockRowInput } from './stockImport';
 
 /**
@@ -34,6 +46,7 @@ export interface BotUser {
   username: string | null;
   status: BotUserStatus;
   ogf_access: boolean;
+  ogf_money?: boolean;
   ogf_subscribed?: boolean;
   created_at: string;
   decided_at: string | null;
@@ -360,6 +373,30 @@ export async function setUserOgfAccess(
 }
 
 /**
+ * Выдаёт или отзывает доступ пользователя к денежным суммам ОГФ (колонка ogf_money в bot_users).
+ */
+export async function setUserOgfMoney(
+  params: {
+    telegramId: number;
+    ogfMoney: boolean;
+  },
+  db: SupabaseClient = getDb(),
+): Promise<BotUser | null> {
+  const { data, error } = await db
+    .from('bot_users')
+    .update({ ogf_money: params.ogfMoney })
+    .eq('telegram_id', params.telegramId)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    throw formatDbError('Ошибка обновления ogf_money в bot_users', error);
+  }
+
+  return data as BotUser | null;
+}
+
+/**
  * Возвращает список пользователей с указанным статусом.
  */
 export async function listUsersByStatus(
@@ -541,7 +578,7 @@ export function formatSafeDbErrorForAdmin(
   const shortReason = raw.length > 350 ? `${raw.slice(0, 347)}...` : raw;
 
   if (
-    /PGRST202|Could not find the function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items|ogf_consumption|ogf_daily|ogf_search_all_items)|function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items|ogf_consumption|ogf_daily|ogf_search_all_items).*? does not exist/i.test(
+    /PGRST202|Could not find the function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items|ogf_consumption|ogf_daily|ogf_search_all_items|ogf_weeks|ogf_analysis_meta|ogf_anomalies)|function .*?(replace_stock|undo_stock|ogf_save_report|ogf_search_items|ogf_consumption|ogf_daily|ogf_search_all_items|ogf_weeks|ogf_analysis_meta|ogf_anomalies).*? does not exist/i.test(
       raw,
     )
   ) {
@@ -1985,6 +2022,210 @@ export async function getOgfPreviousSingleDayHistory(
     prevExpenseByCode,
   };
 }
+
+/**
+ * Возвращает недельный расход по ОГФ (пн–вс) через RPC ogf_weeks.
+ */
+export async function getOgfWeeks(
+  params: { weeks?: number } = {},
+  db: SupabaseClient = getDb(),
+): Promise<OgfWeekEntry[]> {
+  const n = params.weeks ?? 8;
+  const batchSize = 1000;
+  const result: OgfWeekEntry[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .rpc('ogf_weeks', { p_n: n })
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка ogf_weeks', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      result.push({
+        week_start: String(row.week_start ?? ''),
+        code: String(row.code ?? ''),
+        name: String(row.name ?? ''),
+        unit: String(row.unit ?? ''),
+        category: row.category ? String(row.category) : null,
+        expense_qty: Number(row.expense_qty) || 0,
+        expense_sum: Number(row.expense_sum) || 0,
+        covered_days: Number(row.covered_days) || 0,
+        is_complete: Boolean(row.is_complete),
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return result;
+}
+
+/**
+ * Возвращает метаданные покрытия неделями и днями через RPC ogf_analysis_meta.
+ */
+export async function getOgfAnalysisMeta(
+  db: SupabaseClient = getDb(),
+): Promise<OgfAnalysisMeta> {
+  const { data, error } = await db.rpc('ogf_analysis_meta');
+  if (error) {
+    throw formatDbError('Ошибка ogf_analysis_meta', error);
+  }
+
+  const rows = (data ?? []) as Array<Record<string, unknown>>;
+  if (rows.length === 0) {
+    return {
+      complete_weeks: 0,
+      covered_days: 0,
+      crossed_reports_count: 0,
+      last_complete_week_start: null,
+      last_complete_week_end: null,
+      max_date_to: null,
+      week_coverages: [],
+    };
+  }
+
+  const row = rows[0];
+  const rawCoverages = Array.isArray(row.week_coverages) ? row.week_coverages : [];
+  const weekCoverages: OgfWeekCoverage[] = rawCoverages
+    .map((item) => {
+      const rec = item as Record<string, unknown>;
+      return {
+        week_start: String(rec.week_start ?? ''),
+        covered_days: Number(rec.covered_days) || 0,
+        is_complete: Boolean(rec.is_complete),
+      };
+    })
+    .filter((w) => w.week_start !== '');
+
+  return {
+    complete_weeks: Number(row.complete_weeks) || 0,
+    covered_days: Number(row.covered_days) || 0,
+    crossed_reports_count: Number(row.crossed_reports_count) || 0,
+    last_complete_week_start: row.last_complete_week_start
+      ? String(row.last_complete_week_start)
+      : null,
+    last_complete_week_end: row.last_complete_week_end
+      ? String(row.last_complete_week_end)
+      : null,
+    max_date_to: row.max_date_to ? String(row.max_date_to) : null,
+    week_coverages: weekCoverages,
+  };
+}
+
+/**
+ * Возвращает список всех аномалий ОГФ из SQL-функции ogf_anomalies.
+ */
+export async function getOgfAnomalies(
+  db: SupabaseClient = getDb(),
+): Promise<OgfAnomalyRow[]> {
+  const batchSize = 1000;
+  const result: OgfAnomalyRow[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await db
+      .rpc('ogf_anomalies')
+      .range(offset, offset + batchSize - 1);
+
+    if (error) {
+      throw formatDbError('Ошибка ogf_anomalies', error);
+    }
+
+    const batch = (data ?? []) as Array<Record<string, unknown>>;
+    for (const row of batch) {
+      result.push({
+        anomaly_type: String(row.anomaly_type ?? 'errors') as OgfAnomalyType,
+        code: String(row.code ?? ''),
+        name: String(row.name ?? ''),
+        unit: String(row.unit ?? ''),
+        category: row.category ? String(row.category) : null,
+        week_start: row.week_start ? String(row.week_start) : null,
+        week_end: row.week_end ? String(row.week_end) : null,
+        current_qty: Number(row.current_qty) || 0,
+        baseline_qty: Number(row.baseline_qty) || 0,
+        ratio:
+          row.ratio === null || row.ratio === undefined
+            ? null
+            : Number(row.ratio),
+        diff_qty: Number(row.diff_qty) || 0,
+        current_sum: Number(row.current_sum) || 0,
+        baseline_sum: Number(row.baseline_sum) || 0,
+        diff_sum: Number(row.diff_sum) || 0,
+        closing_qty: Number(row.closing_qty) || 0,
+        closing_sum: Number(row.closing_sum) || 0,
+        days_without_expense:
+          row.days_without_expense === null || row.days_without_expense === undefined
+            ? null
+            : Number(row.days_without_expense),
+        error_reason: row.error_reason ? String(row.error_reason) : null,
+        report_date: row.report_date ? String(row.report_date) : null,
+      });
+    }
+
+    if (batch.length < batchSize) {
+      break;
+    }
+    offset += batchSize;
+  }
+
+  return result;
+}
+
+/**
+ * Читает все настраиваемые параметры анализа ОГФ из таблицы meta со значениями по умолчанию.
+ */
+export async function getOgfParams(
+  db: SupabaseClient = getDb(),
+): Promise<OgfParams> {
+  const { data, error } = await db
+    .from('meta')
+    .select('key, value')
+    .in('key', [...OGF_PARAM_KEYS]);
+
+  if (error) {
+    throw formatDbError('Ошибка чтения параметров ОГФ из meta', error);
+  }
+
+  const params: OgfParams = { ...DEFAULT_OGF_PARAMS };
+  for (const row of (data ?? []) as MetaEntry[]) {
+    if (!(row.key in OGF_PARAM_DEFS) || !row.value) {
+      continue;
+    }
+    const key = row.key as OgfParamKey;
+    const def = OGF_PARAM_DEFS[key];
+    const parsed = Number(row.value.trim().replace(',', '.'));
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= def.min &&
+      parsed <= def.max &&
+      (!def.integerOnly || Number.isInteger(parsed))
+    ) {
+      params[key] = def.integerOnly ? Math.trunc(parsed) : parsed;
+    }
+  }
+
+  return params;
+}
+
+/**
+ * Сохраняет значение одного настраиваемого параметра ОГФ в таблице meta.
+ */
+export async function setOgfParam(
+  key: OgfParamKey,
+  value: number,
+  db: SupabaseClient = getDb(),
+): Promise<void> {
+  await setMetaValue(key, String(value), db);
+}
+
 
 
 

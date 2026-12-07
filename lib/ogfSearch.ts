@@ -1,6 +1,13 @@
 import { InlineKeyboard } from 'grammy';
 import { formatIsoDateRu } from './ogfImport';
 import { addDaysIso } from './digest';
+import {
+  buildOgf8WeekBars,
+  formatItemAnomaliesBlock,
+  type OgfAnomalyRow,
+  type OgfWeekCoverage,
+  type OgfWeekEntry,
+} from './ogfAnomalies';
 import { escapeTelegramHtml, truncateLabel } from './stockSearch';
 
 export const OGF_SEARCH_PAGE_SIZE = 5;
@@ -813,7 +820,7 @@ export function buildOgfSparkline(params: {
 }
 
 /**
- * Форматирует карточку статистики позиции ОГФ (без цен и сумм).
+ * Форматирует карточку позиции ОГФ (статистика 7/30/90 дн., спарклайн 14 дн., график 8 недель и аномалии).
  */
 export function formatOgfStatsCardView(params: {
   meta: OgfStatsItemMeta;
@@ -821,6 +828,10 @@ export function formatOgfStatsCardView(params: {
   dailyRows: OgfDailyEntry[];
   endDateIso: string;
   backToPage?: number | null;
+  weeklyRows?: OgfWeekEntry[];
+  weekCoverages?: OgfWeekCoverage[];
+  itemAnomalies?: OgfAnomalyRow[];
+  canSeeMoney?: boolean;
 }): { text: string; replyMarkup: InlineKeyboard } {
   const { meta, windows } = params;
   const safeName = escapeTelegramHtml(meta.name);
@@ -887,6 +898,24 @@ export function formatOgfStatsCardView(params: {
 
   for (const multiLine of spark.multiDayLines) {
     lines.push(`• ${escapeTelegramHtml(multiLine)}`);
+  }
+
+  if (params.weeklyRows !== undefined) {
+    const weekBars = buildOgf8WeekBars({
+      weeklyRows: params.weeklyRows,
+      weekCoverages: params.weekCoverages,
+      endDateIso: params.endDateIso,
+      unit: meta.unit,
+    });
+    lines.push('', '📅 <b>Расход за 8 недель:</b>', ...weekBars.lines);
+  }
+
+  if (params.itemAnomalies && params.itemAnomalies.length > 0) {
+    const anomalyLines = formatItemAnomaliesBlock(
+      params.itemAnomalies,
+      Boolean(params.canSeeMoney),
+    );
+    lines.push(...anomalyLines);
   }
 
   const keyboard = new InlineKeyboard().text(

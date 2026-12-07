@@ -85,6 +85,7 @@ class InMemoryAccessStore implements AccessStore {
       username: params.username,
       status: 'pending',
       ogf_access: false,
+      ogf_money: false,
       created_at: params.notifiedAt,
       decided_at: null,
       decided_by: null,
@@ -143,6 +144,7 @@ class InMemoryAccessStore implements AccessStore {
       username: null,
       status: params.status,
       ogf_access: false,
+      ogf_money: false,
       created_at: params.decidedAt,
       decided_at: params.decidedAt,
       decided_by: params.decidedBy,
@@ -161,6 +163,18 @@ class InMemoryAccessStore implements AccessStore {
       return null;
     }
     existing.ogf_access = params.ogfAccess;
+    return existing;
+  }
+
+  async setUserOgfMoney(params: {
+    telegramId: number;
+    ogfMoney: boolean;
+  }): Promise<BotUser | null> {
+    const existing = this.users.get(params.telegramId);
+    if (!existing) {
+      return null;
+    }
+    existing.ogf_money = params.ogfMoney;
     return existing;
   }
 
@@ -183,6 +197,7 @@ class InMemoryAccessStore implements AccessStore {
       username: null,
       status: 'approved',
       ogf_access: true,
+      ogf_money: false,
       ogf_subscribed: params.ogfSubscribed,
       created_at: '2026-12-01T00:00:00.000Z',
       decided_at: null,
@@ -736,6 +751,10 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
       'digest_test',
       'ogf_grant',
       'ogf_revoke',
+      'ogf_money_grant',
+      'ogf_money_revoke',
+      'ogf_set',
+      'ogf_params',
       'ogf_days',
       'ogf_summary',
       'ogf_reports',
@@ -747,7 +766,15 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
 
   const ogfOffBtns = createOgfMenuInlineKeyboard(false).inline_keyboard.flat().map((b) => b.text);
   const ogfOnBtns = createOgfMenuInlineKeyboard(true).inline_keyboard.flat().map((b) => b.text);
-  assert.ok(ogfOffBtns.includes('🔔 Сводка ОГФ: выкл'));
+  assert.deepEqual(ogfOffBtns, [
+    '🚨 Аномалии',
+    '📈 Динамика',
+    '💰 Деньги и ABC',
+    '📄 Отчёт Excel',
+    '🔍 Остаток ОГФ',
+    '📊 Позиция',
+    '🔔 Сводка ОГФ: выкл',
+  ]);
   assert.ok(ogfOnBtns.includes('🔔 Сводка ОГФ: вкл'));
 
   const kb = createMainKeyboard();
@@ -774,6 +801,8 @@ test('botProfile respects Telegram length limits and keyboard structure', () => 
   assert.equal(buildHelpText(false, true).includes(KEYBOARD_BUTTONS.ogf), true);
   assert.equal(buildHelpText(true).includes('/refresh'), true);
   assert.equal(buildHelpText(true).includes('/ogf_grant'), true);
+  assert.equal(buildHelpText(true).includes('/ogf_money_grant'), true);
+  assert.equal(buildHelpText(true).includes('/ogf_set'), true);
 });
 
 test('botSetup handles webhook, profile_hash caching, DB errors, and independent steps', async () => {
@@ -2885,14 +2914,14 @@ test('OGF Module Stage 1 end-to-end: /ogf_grant & /ogf_revoke, xlsx upload with 
   assert.match(String(ogfMenuPayload?.text), /Склад ОГФ/);
 
   calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(709, 5001, 'ogf:menu:top'));
-  const topEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
-  assert.match(String(topEdit?.text), /Топ расходов ОГФ/);
+  await bot.handleUpdate(makeCallbackUpdate(709, 5001, 'ogf:menu:anomalies'));
+  const anomaliesEdit = calls.find((c) => c.method === 'editMessageText')?.payload;
+  assert.match(String(anomaliesEdit?.text), /Аномалии ОГФ/);
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(710, 5001, 'ogf:menu:stats'));
   assert.equal(states.get(5001)?.search_mode, 'ogf_stats');
-  assert.match(String(calls.at(-1)?.payload.text), /Статистика позиции ОГФ/);
+  assert.match(String(calls.at(-1)?.payload.text), /Позиция ОГФ/);
 
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(711, 5001, 'ogf:menu:search'));
@@ -3564,7 +3593,14 @@ test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Stat
   });
 
   // 1. Пользователь 5002 без ogf_access блокируется на всех новых callback'ах и /ogf_days
-  for (const cb of ['ogf:menu:low', 'ogft:d:30', 'ogfl:1', 'ogfsp:1', 'ogfsi:ST1', 'ogfsx:ST1']) {
+  for (const cb of [
+    'ogf:menu:anomalies',
+    'ogf:menu:dynamics',
+    'ogfa:overview',
+    'ogfsp:1',
+    'ogfsi:ST1',
+    'ogfsx:ST1',
+  ]) {
     calls.length = 0;
     await bot.handleUpdate(makeCallbackUpdate(800, 5002, cb));
     assert.match(String(calls.at(-1)?.payload.text), /нет доступа к разделу ОГФ/i);
@@ -3583,42 +3619,15 @@ test('OGF Stage 2 end-to-end: /ogf_days, Top + Excel, Low stock pagination, Stat
   assert.equal(lowDaysSetting, 15);
   assert.match(String(calls.at(-1)?.payload.text), /обновлён: 15 дн\./);
 
-  // 3. Топ расходов: период -> категория -> список -> Excel
-  calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(804, 5001, 'ogft:d:30'));
-  const catText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
-  assert.match(catText, /Выберите категорию/);
+  // 3. Кнопки разделов в разработке отвечают «Раздел в разработке»
+  for (const [idx, stubCb] of (['ogf:menu:dynamics', 'ogf:menu:money', 'ogf:menu:excel'] as const).entries()) {
+    calls.length = 0;
+    await bot.handleUpdate(makeCallbackUpdate(804 + idx, 5001, stubCb));
+    const ans = calls.find((c) => c.method === 'answerCallbackQuery')?.payload;
+    assert.equal(ans?.text, 'Раздел в разработке');
+  }
 
-  // Обычный пользователь даже при подмене ":s:" не получает суммы и сортировку по сумме
-  calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(805, 5001, 'ogft:r:30:0:s:1'));
-  const topUserText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
-  assert.match(topUserText, /1\. Меропенем 1 г/);
-  assert.equal(topUserText.includes('9 000 000'), false);
-
-  // Админ при ":s:" видит сумму и сортировку по сумме
-  calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(806, 1001, 'ogft:r:30:0:s:1'));
-  const topAdminText = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
-  assert.match(topAdminText, /1\. Позиция ОГФ 12/);
-  assert.match(topAdminText, /9\u00A0000\u00A0000/);
-
-  calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(807, 5001, 'ogft:xls:30:1:q'));
-  assert.ok(calls.some((c) => c.method === 'sendDocument'));
-
-  // 4. «Скоро закончится» с порогом 15 и пагинацией ogfl:2 (в данных >= 11 позиций с supply_days <= 15)
-  calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(808, 5001, 'ogf:menu:low'));
-  const lowPage1 = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
-  assert.match(lowPage1, /запас ≤ 15 дн\./);
-
-  calls.length = 0;
-  await bot.handleUpdate(makeCallbackUpdate(809, 5001, 'ogfl:2'));
-  const lowPage2 = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
-  assert.match(lowPage2, /11\./);
-
-  // 5. «Статистика»: режим ogf_stats, поиск нулевых остатков, пагинация, карточка и Excel
+  // 4. «Позиция ОГФ» (бывшая «Статистика»): режим ogf_stats, поиск нулевых остатков, пагинация, карточка с 8-недельным графиком и Excel
   calls.length = 0;
   await bot.handleUpdate(makeCallbackUpdate(810, 5001, 'ogf:menu:stats'));
   assert.equal(states.get(5001)?.search_mode, 'ogf_stats');
@@ -4926,7 +4935,18 @@ test('OGF daily summary: formatting, anomaly detection, subscription, auto-push 
     };
   }
 
-  // Загрузка однодневного отчёта 03.12.2026 -> пуш 1001 (с суммой), 5001 (без суммы), 5003 (403 -> сброс), пропуск 5004
+  // Пользователь 5005 с ogf_access + ogf_money + ogf_subscribed должен получить сумму (в учётных ценах) и аномалии
+  await store.upsertUserStatus({
+    telegramId: 5005,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.setUserOgfAccess({ telegramId: 5005, ogfAccess: true });
+  await store.setUserOgfMoney({ telegramId: 5005, ogfMoney: true });
+  await store.setUserOgfSubscribed({ telegramId: 5005, ogfSubscribed: true });
+
+  // Загрузка однодневного отчёта 03.12.2026 -> пуш 1001 (с суммой), 5001 (без суммы), 5005 (с ogf_money -> с суммой), 5003 (403 -> сброс), пропуск 5004
   calls.length = 0;
   await bot.handleUpdate(makeSingleDayUploadUpdate(974));
   const summarySends = calls.filter(
@@ -4934,12 +4954,22 @@ test('OGF daily summary: formatting, anomaly detection, subscription, auto-push 
       c.method === 'sendMessage' &&
       String(c.payload.text).includes('ОГФ · расход за 03.12.2026'),
   );
-  assert.equal(summarySends.length, 3); // 1001, 5001 и попытка 5003
+  assert.equal(summarySends.length, 4); // 1001, 5001, 5005 и попытка 5003
   const sendToAdmin = summarySends.find((c) => c.payload.chat_id === 1001)!;
   const sendToUser = summarySends.find((c) => c.payload.chat_id === 5001)!;
-  assert.match(String(sendToAdmin.payload.text), /Сумма расхода: <b>100\u00A0000<\/b>/);
+  const sendToMoneyUser = summarySends.find((c) => c.payload.chat_id === 5005)!;
+  assert.match(
+    String(sendToAdmin.payload.text),
+    /Сумма расхода: <b>100\u00A0000<\/b> \(в учётных ценах\)/,
+  );
   assert.match(String(sendToAdmin.payload.text), /↑ в 5 раза выше обычного/);
+  assert.match(String(sendToAdmin.payload.text), /🚨 Аномалий:/);
+  assert.match(
+    String(sendToMoneyUser.payload.text),
+    /Сумма расхода: <b>100\u00A0000<\/b> \(в учётных ценах\)/,
+  );
   assert.equal(String(sendToUser.payload.text).includes('Сумма расхода'), false);
+  assert.equal(String(sendToUser.payload.text).includes('в учётных ценах'), false);
   assert.equal(summarySends.some((c) => c.payload.chat_id === 5004), false);
   assert.equal((await store.getBotUser(5003))?.ogf_subscribed, false);
   assert.equal(metaMap.get('ogf_last_pushed_date'), '2026-12-03');
@@ -4959,7 +4989,7 @@ test('OGF daily summary: formatting, anomaly detection, subscription, auto-push 
   assert.equal(
     calls.filter((c) => String(c.payload.text ?? '').includes('ОГФ · расход за 03.12.2026'))
       .length,
-    2, // 1001 и 5001 (5003 уже отписан)
+    3, // 1001, 5001 и 5005 (5003 уже отписан)
   );
 
   // Команда /ogf_summary 02.12.2026: только админу, только себе, не меняет ogf_last_pushed_date
@@ -5325,11 +5355,562 @@ test('isTelegramBlockedError и защита cron от бесконечных п
   assert.equal(a4.alreadySent, true);
 });
 
+test('OGF calendar weeks (Asia/Almaty Mon-Sun), boundary crossing exclusion, and 5 anomaly rules', async () => {
+  const {
+    buildOgf8WeekBars,
+    computeOgfAnalysisMetaFromReports,
+    computeOgfAnomaliesFromData,
+    computeOgfWeeksFromReports,
+    formatOgfAnomaliesView,
+    formatOgfParamsView,
+    getIsoWeekStartAlmaty,
+    parseOgfSetArg,
+  } = await import('./ogfAnomalies');
 
+  // 1. Проверка недели пн-вс по календарным датам
+  assert.equal(getIsoWeekStartAlmaty('2026-11-30'), '2026-11-30'); // понедельник
+  assert.equal(getIsoWeekStartAlmaty('2026-12-06'), '2026-11-30'); // воскресенье той же недели
+  assert.equal(getIsoWeekStartAlmaty('2026-12-07'), '2026-12-07'); // следующий понедельник
 
+  // 2. Разбор /ogf_set и форматирование /ogf_params
+  assert.deepEqual(parseOgfSetArg('/ogf_set ogf_growth_ratio 2.25'), {
+    ok: true,
+    key: 'ogf_growth_ratio',
+    value: 2.25,
+    formattedValue: '2.25',
+  });
+  assert.deepEqual(parseOgfSetArg('/ogf_set ogf_low_days 14'), {
+    ok: true,
+    key: 'ogf_low_days',
+    value: 14,
+    formattedValue: '14',
+  });
+  assert.equal(parseOgfSetArg('/ogf_set unknown_key 5').ok, false);
+  assert.equal(parseOgfSetArg('/ogf_set ogf_low_days 7.5').ok, false);
+  assert.match(formatOgfParamsView({
+    ogf_growth_ratio: 1.5,
+    ogf_min_units: 5,
+    ogf_min_sum: 5000,
+    ogf_money_jump_ratio: 1.3,
+    ogf_low_days: 7,
+  }), /ogf_money_jump_ratio/);
 
+  // 3. Недостаточная история (< 4 полных недель и < 30 дней): growth/stop/stale/money_jump отключены, errors работает
+  const shortReports = [
+    { id: 1, date_from: '2026-11-02', date_to: '2026-11-08' }, // 1 полная неделя (7 дн.)
+    { id: 2, date_from: '2026-11-09', date_to: '2026-11-12' }, // неполная неделя (4 дн.)
+    { id: 3, date_from: '2026-11-15', date_to: '2026-11-18' }, // пересекает вс 15.11 -> пн 16.11!
+  ];
+  const shortLedger = [
+    {
+      report_id: 1,
+      code: 'ERR01',
+      name: 'Позиция с отрицательным остатком',
+      unit: 'амп',
+      category: 'Антибиотики',
+      opening_qty: 10,
+      receipt_qty: 0,
+      expense_qty: 15,
+      closing_qty: -5,
+      expense_sum: 15000,
+      closing_sum: -5000,
+    },
+    {
+      report_id: 3,
+      code: 'ERR01',
+      name: 'Позиция с отрицательным остатком',
+      unit: 'амп',
+      category: 'Антибиотики',
+      opening_qty: 10,
+      receipt_qty: 0,
+      expense_qty: 12,
+      closing_qty: -2,
+      expense_sum: 12000,
+      closing_sum: -2000,
+    },
+  ];
+  const shortMeta = computeOgfAnalysisMetaFromReports(shortReports);
+  assert.equal(shortMeta.complete_weeks, 1);
+  assert.equal(shortMeta.crossed_reports_count, 1);
+  assert.equal(shortMeta.covered_days, 15);
 
+  const shortAnomalies = computeOgfAnomaliesFromData({
+    reports: shortReports,
+    ledger: shortLedger,
+  });
+  assert.deepEqual(
+    shortAnomalies.map((a) => a.anomaly_type),
+    ['errors'],
+  );
+  assert.equal(shortAnomalies[0].error_reason, 'Отрицательный остаток');
 
+  const shortViewUser = formatOgfAnomaliesView({
+    meta: shortMeta,
+    anomalies: shortAnomalies,
+    canSeeMoney: false,
+  });
+  assert.match(shortViewUser.text, /минимум 4 полные недели, загружено 1/);
+  assert.match(shortViewUser.text, /минимум 30 дней с отчётами, загружено 15/);
+  assert.match(shortViewUser.text, /Отчётов на стыке недель.*: 1/);
+  assert.equal(shortViewUser.text.includes('Скачок в деньгах'), false);
 
+  // 4. Полная история (>= 4 полные недели + 1 отчёт на стыке недель + >= 30 дней) и все 5 типов аномалий
+  // Недели:
+  // W1: 2026-11-02..2026-11-08 (7 однодневных отчётов)
+  // W2: 2026-11-09..2026-11-15 (1 недельный отчёт)
+  // W3: 2026-11-16..2026-11-22 (1 недельный отчёт)
+  // W4: 2026-11-23..2026-11-29 (1 недельный отчёт — последняя полная неделя)
+  // Плюс пересекающий границу недели отчёт 2026-11-29..2026-12-01 (исключён из недельного расчёта!)
+  // И добор >= 30 дней через более ранний период 2026-10-25..2026-10-31 (пересекающий границу 25.10->26.10, только для стажа)
+  const fullReports = [
+    { id: 100, date_from: '2026-10-25', date_to: '2026-10-31' }, // пересекает границу недели (вс->пн), +7 дней покрытия
+    // W1 однодневные 02.11..08.11
+    { id: 101, date_from: '2026-11-02', date_to: '2026-11-02' },
+    { id: 102, date_from: '2026-11-03', date_to: '2026-11-03' },
+    { id: 103, date_from: '2026-11-04', date_to: '2026-11-04' },
+    { id: 104, date_from: '2026-11-05', date_to: '2026-11-05' },
+    { id: 105, date_from: '2026-11-06', date_to: '2026-11-06' },
+    { id: 106, date_from: '2026-11-07', date_to: '2026-11-07' },
+    { id: 107, date_from: '2026-11-08', date_to: '2026-11-08' },
+    // W2..W4 недельные отчёты
+    { id: 108, date_from: '2026-11-09', date_to: '2026-11-15' },
+    { id: 109, date_from: '2026-11-16', date_to: '2026-11-22' },
+    { id: 110, date_from: '2026-11-23', date_to: '2026-11-29' },
+    // Стыковой отчёт: НЕ должен попасть ни в ogf_weeks, ни в W4 аномалий
+    { id: 111, date_from: '2026-11-29', date_to: '2026-12-01' },
+  ];
 
+  const fullLedger: import('./ogfAnomalies').OgfRawLedgerInput[] = [];
+  const addLedger = (
+    reportId: number,
+    code: string,
+    name: string,
+    category: string,
+    open: number,
+    rec: number,
+    exp: number,
+    close: number,
+    price = 1000,
+  ) => {
+    fullLedger.push({
+      report_id: reportId,
+      code,
+      name,
+      unit: 'фл',
+      category,
+      opening_qty: open,
+      receipt_qty: rec,
+      expense_qty: exp,
+      closing_qty: close,
+      expense_sum: exp * price,
+      closing_sum: close * price,
+    });
+  };
 
+  // Загружаем данные по W1 (7 однодневных суммируются) и W2, W3, W4
+  for (let d = 101; d <= 107; d += 1) {
+    // Рост (GRW01): 2/день в W1 = 14 в неделю
+    addLedger(d, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 200, 0, 2, 198, 2000);
+    // Остановка (STP01): 2/день в W1 = 14 в неделю
+    addLedger(d, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 200, 0, 2, 198, 500);
+    // Залежи (STL01): 0 расхода везде при остатке 50 на сумму 50 000
+    addLedger(d, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+  }
+  // W2 и W3 (недельные)
+  for (const rId of [108, 109]) {
+    addLedger(rId, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 150, 0, 14, 136, 2000);
+    addLedger(rId, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 150, 0, 14, 136, 500);
+    addLedger(rId, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+  }
+  // W4 (последняя полная неделя): GRW01 вырос с 14 до 42 (×3), STP01 упал до 0 при остатке 100, STL01 без движения
+  addLedger(110, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 136, 0, 42, 94, 2000);
+  addLedger(110, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 100, 0, 0, 100, 500);
+  addLedger(110, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+  // Стыковой отчёт (id=111): если бы попал в W4, испортил бы расчёт остановки (exp=100 для STP01) и дал бы ошибку баланса в последнем отчёте для ERR02
+  addLedger(111, 'GRW01', 'Меропенем 1 г', 'Антибиотики', 94, 0, 0, 94, 2000);
+  addLedger(111, 'STP01', 'Амикацин 500 мг', 'Антибиотики', 100, 0, 0, 100, 500);
+  addLedger(111, 'STL01', 'Лежалый препарат', 'Растворы', 50, 0, 0, 50, 1000);
+  addLedger(111, 'ERR02', 'Ошибка расхода', 'Антибиотики', 5, 0, 12, 0, 1000); // расход 12 > 5 + 0
+
+  const fullMeta = computeOgfAnalysisMetaFromReports(fullReports);
+  assert.equal(fullMeta.complete_weeks, 4);
+  assert.equal(fullMeta.crossed_reports_count, 2);
+  assert.ok(fullMeta.covered_days >= 30);
+  assert.equal(fullMeta.last_complete_week_start, '2026-11-23');
+  assert.equal(fullMeta.last_complete_week_end, '2026-11-29');
+
+  const weeks = computeOgfWeeksFromReports(fullReports, fullLedger, 8);
+  const w1Grw = weeks.find((w) => w.week_start === '2026-11-02' && w.code === 'GRW01');
+  const w4Grw = weeks.find((w) => w.week_start === '2026-11-23' && w.code === 'GRW01');
+  assert.equal(w1Grw?.expense_qty, 14);
+  assert.equal(w1Grw?.is_complete, true);
+  assert.equal(w4Grw?.expense_qty, 42); // стыковой отчёт 111 исключён
+
+  const anomalies = computeOgfAnomaliesFromData({
+    reports: fullReports,
+    ledger: fullLedger,
+  });
+  const types = new Set(anomalies.map((a) => a.anomaly_type));
+  assert.ok(types.has('growth'));
+  assert.ok(types.has('stop'));
+  assert.ok(types.has('stale'));
+  assert.ok(types.has('errors'));
+  assert.ok(types.has('money_jump'));
+
+  const grw = anomalies.find((a) => a.anomaly_type === 'growth' && a.code === 'GRW01')!;
+  assert.equal(grw.baseline_qty, 14);
+  assert.equal(grw.current_qty, 42);
+  assert.equal(grw.ratio, 3);
+
+  const jumpAll = anomalies.find((a) => a.anomaly_type === 'money_jump' && a.code === '__ALL__')!;
+  assert.ok((jumpAll.ratio ?? 0) > 2);
+
+  // Для пользователя без ogf_money скрываются money_jump и все денежные суммы, а с ogf_money — всё видно с «в учётных ценах»
+  const viewNoMoney = formatOgfAnomaliesView({
+    meta: fullMeta,
+    anomalies,
+    canSeeMoney: false,
+  });
+  assert.equal(viewNoMoney.text.includes('Скачок в деньгах'), false);
+  assert.equal(viewNoMoney.text.includes('в учётных ценах'), false);
+  assert.equal(viewNoMoney.text.includes('50\u00A0000'), false);
+
+  const viewWithMoney = formatOgfAnomaliesView({
+    meta: fullMeta,
+    anomalies,
+    canSeeMoney: true,
+  });
+  assert.match(viewWithMoney.text, /Скачок в деньгах/);
+  assert.match(viewWithMoney.text, /в учётных ценах/);
+
+  // 8-недельный график для позиции
+  const bars = buildOgf8WeekBars({
+    weeklyRows: weeks.filter((w) => w.code === 'GRW01'),
+    weekCoverages: fullMeta.week_coverages,
+    endDateIso: '2026-11-30',
+    unit: 'фл',
+  });
+  assert.equal(bars.hasAnyData, true);
+  assert.equal(bars.lines.length, 8);
+  assert.ok(bars.lines.some((l) => l.includes('████████ <b>42 фл</b>')));
+  assert.ok(bars.lines.some((l) => l.includes('нет отчётов')));
+});
+
+test('OGF rebuilt menu, /ogf_money_grant/revoke, /ogf_params/set, Anomalies pagination, Position 8-week chart & safe errors', async () => {
+  const ExcelJS = (await import('exceljs')).default;
+  const config = makeTestConfig({ adminIds: [1001] });
+  const store = new InMemoryAccessStore();
+  await store.upsertUserStatus({
+    telegramId: 5001,
+    status: 'approved',
+    decidedBy: 1001,
+    decidedAt: '2026-12-01T00:00:00.000Z',
+  });
+  await store.setUserOgfAccess({ telegramId: 5001, ogfAccess: true });
+
+  const metaValues = new Map<string, string>();
+  let simulateSqlError = false;
+
+  const sampleMeta: import('./ogfAnomalies').OgfAnalysisMeta = {
+    complete_weeks: 5,
+    covered_days: 35,
+    crossed_reports_count: 1,
+    last_complete_week_start: '2026-11-23',
+    last_complete_week_end: '2026-11-29',
+    max_date_to: '2026-12-03',
+    week_coverages: [
+      { week_start: '2026-11-23', covered_days: 7, is_complete: true },
+      { week_start: '2026-11-16', covered_days: 7, is_complete: true },
+    ],
+  };
+
+  // Генерируем 7 аномалий growth чтобы проверить кнопку «Показать ещё» и пагинацию ogfa:sec:growth:2
+  const sampleAnomalies: import('./ogfAnomalies').OgfAnomalyRow[] = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      anomaly_type: 'growth' as const,
+      code: i === 0 ? 'ITEM1' : `GR_${i}`,
+      name: i === 0 ? 'Меропенем 1 г' : `Препарат роста ${i + 1}`,
+      unit: 'фл',
+      category: 'Антибиотики',
+      week_start: '2026-11-23',
+      week_end: '2026-11-29',
+      current_qty: 40 - i,
+      baseline_qty: 10,
+      ratio: (40 - i) / 10,
+      diff_qty: 30 - i,
+      current_sum: (40 - i) * 1000,
+      baseline_sum: 10_000,
+      diff_sum: (30 - i) * 1000,
+      closing_qty: 50,
+      closing_sum: 50_000,
+      days_without_expense: null,
+      error_reason: null,
+      report_date: null,
+    })),
+    {
+      anomaly_type: 'money_jump',
+      code: '__ALL__',
+      name: 'Все позиции',
+      unit: '',
+      category: null,
+      week_start: '2026-11-23',
+      week_end: '2026-11-29',
+      current_qty: 0,
+      baseline_qty: 0,
+      ratio: 1.8,
+      diff_qty: 0,
+      current_sum: 540_000,
+      baseline_sum: 300_000,
+      diff_sum: 240_000,
+      closing_qty: 0,
+      closing_sum: 0,
+      days_without_expense: null,
+      error_reason: null,
+      report_date: null,
+    },
+  ];
+
+  const bot = createBot(
+    config,
+    { store },
+    {
+      search: {
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardRows() {
+          return [];
+        },
+        async getUserState() {
+          return null;
+        },
+        async saveUserState() {},
+        async getLastSync() {
+          return null;
+        },
+        async getDigestDays() {
+          return 90;
+        },
+      },
+      ogf: {
+        async saveReport() {
+          throw new Error('not used');
+        },
+        async searchItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getCardEntry() {
+          return null;
+        },
+        async setSearchMode() {},
+        async saveOgfUserState() {},
+        async getLowDays() {
+          return 7;
+        },
+        async setLowDays() {},
+        async getConsumption() {
+          return [];
+        },
+        async listCategories() {
+          return [];
+        },
+        async getDaily() {
+          return [
+            {
+              report_id: 1,
+              date_from: '2026-12-03',
+              date_to: '2026-12-03',
+              period_days: 1,
+              is_single_day: true,
+              expense_qty: 12,
+              expense_sum: 24_000,
+              receipt_qty: 0,
+              receipt_sum: 0,
+              closing_qty: 50,
+              closing_sum: 100_000,
+              avg_daily: 12,
+              summary_line: null,
+            },
+          ];
+        },
+        async searchAllItems() {
+          return { items: [], totalCount: 0, isFuzzy: false };
+        },
+        async getStatsItemMeta() {
+          return {
+            code: 'ITEM1',
+            name: 'Меропенем 1 г',
+            unit: 'фл',
+            category: 'Антибиотики',
+            mnn: 'Меропенем',
+            closing_qty: 50,
+            latest_date_to: '2026-12-03',
+          };
+        },
+        async saveOgfStatsUserState() {},
+        async getWeeks() {
+          return [
+            {
+              week_start: '2026-11-23',
+              code: 'ITEM1',
+              name: 'Меропенем 1 г',
+              unit: 'фл',
+              category: 'Антибиотики',
+              expense_qty: 40,
+              expense_sum: 40_000,
+              covered_days: 7,
+              is_complete: true,
+            },
+            {
+              week_start: '2026-11-16',
+              code: 'ITEM1',
+              name: 'Меропенем 1 г',
+              unit: 'фл',
+              category: 'Антибиотики',
+              expense_qty: 10,
+              expense_sum: 10_000,
+              covered_days: 7,
+              is_complete: true,
+            },
+          ];
+        },
+        async getAnalysisMeta() {
+          if (simulateSqlError) {
+            throw new Error(`Ошибка PostgreSQL: https://secret.supabase.co/${config.supabaseServiceRoleKey}`);
+          }
+          return sampleMeta;
+        },
+        async getAnomalies() {
+          return sampleAnomalies;
+        },
+        async getOgfParams() {
+          return {
+            ogf_growth_ratio: Number(metaValues.get('ogf_growth_ratio') ?? 1.5),
+            ogf_min_units: Number(metaValues.get('ogf_min_units') ?? 5),
+            ogf_min_sum: Number(metaValues.get('ogf_min_sum') ?? 5000),
+            ogf_money_jump_ratio: Number(metaValues.get('ogf_money_jump_ratio') ?? 1.3),
+            ogf_low_days: Number(metaValues.get('ogf_low_days') ?? 7),
+          };
+        },
+        async setOgfParam(key, val) {
+          metaValues.set(key, String(val));
+        },
+      },
+    },
+  );
+  bot.botInfo = {
+    id: 999999,
+    is_bot: true,
+    first_name: 'PharmacyBot',
+    username: 'pharmacy_test_bot',
+    can_join_groups: true,
+    can_read_all_group_messages: false,
+    supports_inline_queries: false,
+    can_connect_to_business: false,
+    has_main_web_app: false,
+  } as typeof bot.botInfo;
+
+  const calls: RecordedApiCall[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload: payload as Record<string, unknown> });
+    return { ok: true, result: { message_id: calls.length } } as never;
+  });
+
+  // 1. /ogf_params и /ogf_set доступны только админам
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(980, 5001, '/ogf_params'));
+  assert.match(String(calls.at(-1)?.payload.text), /только администраторам/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(981, 1001, '/ogf_set ogf_growth_ratio 1.8'));
+  assert.equal(metaValues.get('ogf_growth_ratio'), '1.8');
+  assert.match(String(calls.at(-1)?.payload.text), /1\.8/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(982, 1001, '/ogf_params'));
+  assert.match(String(calls.at(-1)?.payload.text), /ogf_growth_ratio<\/code> = <b>1\.8<\/b>/);
+
+  // 2. Пользователь 5001 (ogf_access=true, ogf_money=false) не видит суммы, money_jump и получает отказ при ogfa:sec:money_jump:1
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(983, 5001, 'ogf:menu:anomalies'));
+  const anonNoMoney = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(anonNoMoney, /Данные: <b>5<\/b> полных недель, <b>35<\/b> дней с отчётами/);
+  assert.equal(anonNoMoney.includes('Скачок в деньгах'), false);
+  assert.equal(anonNoMoney.includes('в учётных ценах'), false);
+
+  // Пагинация «Показать ещё: Рост (7)» -> 2-я страница (позиции 6..7)
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(984, 5001, 'ogfa:sec:growth:2'));
+  const growthP2Payload = calls.find((c) => c.method === 'editMessageText')?.payload;
+  const growthP2 = String(growthP2Payload?.text);
+  assert.match(growthP2, /6\. Препарат роста 6/);
+  assert.match(growthP2, /7\. Препарат роста 7/);
+  const growthP2Btns = (
+    growthP2Payload?.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }
+  ).inline_keyboard.flat().map((b) => b.text);
+  assert.ok(growthP2Btns.includes('Стр. 2/2'));
+
+  // Попытка открыть денежный раздел напрямую без ogf_money блокируется
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(985, 5001, 'ogfa:sec:money_jump:1'));
+  assert.match(String(calls.at(-1)?.payload.text), /нет доступа к денежным показателям/i);
+
+  // Excel по позиции для 5001 без ogf_money — только 6 колонок (без сумм)
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(986, 5001, 'ogfsx:ITEM1'));
+  const docNoMoney = calls.find((c) => c.method === 'sendDocument')?.payload.document as {
+    fileData: Uint8Array;
+  };
+  const wbNoMoney = new ExcelJS.Workbook();
+  await wbNoMoney.xlsx.load(Buffer.from(docNoMoney.fileData).buffer as unknown as ArrayBuffer);
+  assert.equal(wbNoMoney.getWorksheet('Расход по дням')!.columnCount, 6);
+
+  // 3. Админ выдаёт денежный доступ /ogf_money_grant 5001
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(987, 1001, '/ogf_money_grant 5001'));
+  assert.equal((await store.getBotUser(5001))?.ogf_money, true);
+  assert.match(String(calls.at(-1)?.payload.text), /Доступ к денежным суммам ОГФ выдан пользователю 5001/);
+
+  // Теперь 5001 видит «Скачок в деньгах», суммы «в учётных ценах», 8-недельный график и аномалию в карточке «Позиция», и 9 колонок в Excel
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(988, 5001, 'ogf:menu:anomalies'));
+  const anonWithMoney = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(anonWithMoney, /Скачок в деньгах/);
+  assert.match(anonWithMoney, /в учётных ценах/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(989, 5001, 'ogfsi:ITEM1'));
+  const posCard = String(calls.find((c) => c.method === 'editMessageText')?.payload.text);
+  assert.match(posCard, /Расход за 8 недель:/);
+  assert.match(posCard, /█/);
+  assert.match(posCard, /🚨 <b>Аномалии по позиции:<\/b>/);
+  assert.match(posCard, /в учётных ценах/);
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(990, 5001, 'ogfsx:ITEM1'));
+  const docWithMoney = calls.find((c) => c.method === 'sendDocument')?.payload.document as {
+    fileData: Uint8Array;
+  };
+  const wbWithMoney = new ExcelJS.Workbook();
+  await wbWithMoney.xlsx.load(Buffer.from(docWithMoney.fileData).buffer as unknown as ArrayBuffer);
+  assert.equal(wbWithMoney.getWorksheet('Расход по дням')!.columnCount, 9);
+
+  // Отзыв денежного доступа /ogf_money_revoke 5001
+  calls.length = 0;
+  await bot.handleUpdate(makeMessageUpdate(991, 1001, '/ogf_money_revoke 5001'));
+  assert.equal((await store.getBotUser(5001))?.ogf_money, false);
+
+  // 4. Ошибки БД: пользователь видит нейтральное сообщение, админ — безопасную причину без утечки токенов/URL
+  simulateSqlError = true;
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(992, 5001, 'ogf:menu:anomalies'));
+  const userErrText = String(calls.find((c) => c.method === 'answerCallbackQuery')?.payload.text);
+  assert.equal(userErrText, 'Не удалось загрузить аномалии ОГФ. Попробуйте позже.');
+
+  calls.length = 0;
+  await bot.handleUpdate(makeCallbackUpdate(993, 1001, 'ogf:menu:anomalies'));
+  const adminErrText = String(calls.find((c) => c.method === 'answerCallbackQuery')?.payload.text);
+  assert.match(adminErrText, /Не удалось загрузить аномалии ОГФ/);
+  assert.match(adminErrText, /Причина:/);
+  assert.equal(adminErrText.includes(config.supabaseServiceRoleKey), false);
+});

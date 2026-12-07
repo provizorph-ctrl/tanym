@@ -59,6 +59,7 @@ create table if not exists bot_users (
   status text not null check (status in ('pending', 'approved', 'blocked')),
   ogf_access boolean not null default false,
   ogf_subscribed boolean not null default false,
+  ogf_money boolean not null default false,
   created_at timestamptz not null default now(),
   decided_at timestamptz,
   decided_by bigint,
@@ -68,6 +69,7 @@ create table if not exists bot_users (
 -- Миграция для существующих таблиц bot_users без колонок модуля ОГФ
 alter table bot_users add column if not exists ogf_access boolean not null default false;
 alter table bot_users add column if not exists ogf_subscribed boolean not null default false;
+alter table bot_users add column if not exists ogf_money boolean not null default false;
 
 -- Таблица состояния последнего поискового запроса пользователя (основного, ОГФ и статистики ОГФ раздельно)
 create table if not exists user_state (
@@ -1079,6 +1081,688 @@ begin
 end;
 $$;
 
+-- ============================================================================
+-- Модуль ОГФ (этап 3): календарные недели (пн–вс) и детектор аномалий расхода
+-- ============================================================================
+
+-- Недельная аналитика расхода ОГФ (понедельник–воскресенье по Asia/Almaty).
+-- Отчёты, пересекающие границу недели, в недельный расчёт не включаются.
+drop function if exists public.ogf_weeks(int);
+
+create or replace function public.ogf_weeks(
+  p_n int default 8
+)
+returns table (
+  week_start date,
+  code text,
+  name text,
+  unit text,
+  category text,
+  expense_qty numeric,
+  expense_sum numeric,
+  covered_days int,
+  is_complete boolean
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_max_date_to date;
+  v_latest_week date;
+  v_min_week date;
+begin
+  select max(r.date_to)
+  into v_max_date_to
+  from public.ogf_reports r;
+
+  if v_max_date_to is null then
+    return;
+  end if;
+
+  v_latest_week := date_trunc('week', v_max_date_to::timestamp)::date;
+  if p_n is not null and p_n > 0 then
+    v_min_week := v_latest_week - ((p_n - 1) * 7);
+  end if;
+
+  return query
+  with in_week_reports as (
+    select
+      r.id,
+      r.date_from,
+      r.date_to,
+      r.uploaded_at,
+      date_trunc('week', r.date_from::timestamp)::date as w_start
+    from public.ogf_reports r
+    where date_trunc('week', r.date_from::timestamp)::date = date_trunc('week', r.date_to::timestamp)::date
+      and (v_min_week is null or date_trunc('week', r.date_from::timestamp)::date >= v_min_week)
+  ),
+  week_cov as (
+    select
+      wr.w_start,
+      count(distinct gs::date)::int as cov_days
+    from in_week_reports wr
+    cross join lateral generate_series(wr.date_from, wr.date_to, interval '1 day') as gs
+    group by wr.w_start
+  ),
+  agg as (
+    select
+      wr.w_start,
+      l.code as item_code,
+      sum(l.expense_qty)::numeric as sum_exp_qty,
+      sum(l.expense_sum)::numeric as sum_exp_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    group by wr.w_start, l.code
+  ),
+  latest_meta as (
+    select distinct on (l.code)
+      l.code as item_code,
+      l.name as item_name,
+      l.unit as item_unit,
+      l.category as item_category
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    order by l.code, wr.date_to desc, wr.date_from desc, wr.uploaded_at desc, wr.id desc
+  )
+  select
+    a.w_start,
+    a.item_code,
+    lm.item_name,
+    lm.item_unit,
+    lm.item_category,
+    a.sum_exp_qty,
+    a.sum_exp_sum,
+    wc.cov_days,
+    (wc.cov_days = 7) as week_complete
+  from agg a
+  join week_cov wc on wc.w_start = a.w_start
+  join latest_meta lm on lm.item_code = a.item_code
+  order by a.w_start desc, a.sum_exp_qty desc, lm.item_name asc;
+end;
+$$;
+
+-- Сводные метаданные покрытия историей ОГФ (число полных недель, дней с отчётами и отчётов на стыке недель)
+drop function if exists public.ogf_analysis_meta();
+
+create or replace function public.ogf_analysis_meta()
+returns table (
+  complete_weeks int,
+  covered_days int,
+  crossed_reports_count int,
+  last_complete_week_start date,
+  last_complete_week_end date,
+  max_date_to date,
+  week_coverages jsonb
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_complete_weeks int := 0;
+  v_covered_days int := 0;
+  v_crossed_count int := 0;
+  v_last_w_start date;
+  v_max_date_to date;
+  v_week_coverages jsonb := '[]'::jsonb;
+begin
+  select max(r.date_to) into v_max_date_to from public.ogf_reports r;
+
+  if v_max_date_to is null then
+    return query select 0, 0, 0, null::date, null::date, null::date, '[]'::jsonb;
+    return;
+  end if;
+
+  select count(distinct gs::date)::int
+  into v_covered_days
+  from public.ogf_reports r
+  cross join lateral generate_series(r.date_from, r.date_to, interval '1 day') as gs;
+
+  select count(*)::int
+  into v_crossed_count
+  from public.ogf_reports r
+  where date_trunc('week', r.date_from::timestamp)::date <> date_trunc('week', r.date_to::timestamp)::date;
+
+  with in_week as (
+    select
+      r.date_from,
+      r.date_to,
+      date_trunc('week', r.date_from::timestamp)::date as w_start
+    from public.ogf_reports r
+    where date_trunc('week', r.date_from::timestamp)::date = date_trunc('week', r.date_to::timestamp)::date
+  ),
+  week_cov as (
+    select
+      iw.w_start,
+      count(distinct gs::date)::int as cov_days
+    from in_week iw
+    cross join lateral generate_series(iw.date_from, iw.date_to, interval '1 day') as gs
+    group by iw.w_start
+  )
+  select
+    count(*) filter (where cov_days = 7)::int,
+    max(w_start) filter (where cov_days = 7),
+    coalesce(
+      (
+        select jsonb_agg(
+          jsonb_build_object(
+            'week_start', sub.w_start,
+            'covered_days', sub.cov_days,
+            'is_complete', (sub.cov_days = 7)
+          )
+          order by sub.w_start desc
+        )
+        from (
+          select w_start, cov_days
+          from week_cov
+          order by w_start desc
+          limit 16
+        ) sub
+      ),
+      '[]'::jsonb
+    )
+  into v_complete_weeks, v_last_w_start, v_week_coverages
+  from week_cov;
+
+  return query
+  select
+    coalesce(v_complete_weeks, 0),
+    coalesce(v_covered_days, 0),
+    coalesce(v_crossed_count, 0),
+    v_last_w_start,
+    case when v_last_w_start is not null then (v_last_w_start + 6)::date else null::date end,
+    v_max_date_to,
+    coalesce(v_week_coverages, '[]'::jsonb);
+end;
+$$;
+
+-- Детектор аномалий ОГФ (growth, stop, stale, errors, money_jump) с параметрами из таблицы meta
+drop function if exists public.ogf_anomalies();
+
+create or replace function public.ogf_anomalies()
+returns table (
+  anomaly_type text,
+  code text,
+  name text,
+  unit text,
+  category text,
+  week_start date,
+  week_end date,
+  current_qty numeric,
+  baseline_qty numeric,
+  ratio numeric,
+  diff_qty numeric,
+  current_sum numeric,
+  baseline_sum numeric,
+  diff_sum numeric,
+  closing_qty numeric,
+  closing_sum numeric,
+  days_without_expense int,
+  error_reason text,
+  report_date date
+)
+language plpgsql
+stable
+security definer
+set search_path = public
+set statement_timeout = '30s'
+as $$
+#variable_conflict use_column
+declare
+  v_latest_report_id bigint;
+  v_max_date_to date;
+  v_min_date_from date;
+  v_total_covered_days int := 0;
+  v_growth_ratio numeric;
+  v_min_units numeric;
+  v_min_sum numeric;
+  v_money_jump_ratio numeric;
+  v_last_week_start date;
+  v_prev_week_count int := 0;
+begin
+  select r.id, r.date_to
+  into v_latest_report_id, v_max_date_to
+  from public.ogf_reports r
+  order by r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+  limit 1;
+
+  if v_latest_report_id is null or v_max_date_to is null then
+    return;
+  end if;
+
+  select min(r.date_from) into v_min_date_from from public.ogf_reports r;
+
+  -- Читаем настраиваемые пороги из meta с безопасным разбором и значениями по умолчанию
+  select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
+  into v_growth_ratio
+  from public.meta m
+  where m.key = 'ogf_growth_ratio';
+  v_growth_ratio := coalesce(v_growth_ratio, 1.5);
+
+  select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
+  into v_min_units
+  from public.meta m
+  where m.key = 'ogf_min_units';
+  v_min_units := coalesce(v_min_units, 5);
+
+  select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
+  into v_min_sum
+  from public.meta m
+  where m.key = 'ogf_min_sum';
+  v_min_sum := coalesce(v_min_sum, 5000);
+
+  select case when nullif(btrim(m.value), '') ~ '^\d+(?:\.\d+)?$' then m.value::numeric else null end
+  into v_money_jump_ratio
+  from public.meta m
+  where m.key = 'ogf_money_jump_ratio';
+  v_money_jump_ratio := coalesce(v_money_jump_ratio, 1.3);
+
+  select count(distinct gs::date)::int
+  into v_total_covered_days
+  from public.ogf_reports r
+  cross join lateral generate_series(r.date_from, r.date_to, interval '1 day') as gs;
+
+  -- Определяем последнюю полную неделю и 3–4 предыдущие полные недели
+  with in_week as (
+    select
+      r.id,
+      r.date_from,
+      r.date_to,
+      date_trunc('week', r.date_from::timestamp)::date as w_start
+    from public.ogf_reports r
+    where date_trunc('week', r.date_from::timestamp)::date = date_trunc('week', r.date_to::timestamp)::date
+  ),
+  complete_weeks as (
+    select
+      iw.w_start,
+      row_number() over (order by iw.w_start desc) as rn
+    from in_week iw
+    cross join lateral generate_series(iw.date_from, iw.date_to, interval '1 day') as gs
+    group by iw.w_start
+    having count(distinct gs::date) = 7
+  )
+  select
+    max(cw.w_start) filter (where cw.rn = 1),
+    count(*) filter (where cw.rn between 2 and 5)::int
+  into v_last_week_start, v_prev_week_count
+  from complete_weeks cw;
+
+  return query
+  with in_week_reports as (
+    select
+      r.id,
+      r.date_from,
+      r.date_to,
+      r.uploaded_at,
+      date_trunc('week', r.date_from::timestamp)::date as w_start
+    from public.ogf_reports r
+    where date_trunc('week', r.date_from::timestamp)::date = date_trunc('week', r.date_to::timestamp)::date
+  ),
+  complete_weeks as (
+    select
+      iw.w_start,
+      row_number() over (order by iw.w_start desc) as rn
+    from in_week_reports iw
+    cross join lateral generate_series(iw.date_from, iw.date_to, interval '1 day') as gs
+    group by iw.w_start
+    having count(distinct gs::date) = 7
+  ),
+  prev_week_starts as (
+    select cw.w_start
+    from complete_weeks cw
+    where cw.rn between 2 and 5
+  ),
+  latest_item_meta as (
+    select distinct on (l.code)
+      l.code as item_code,
+      l.name as item_name,
+      l.unit as item_unit,
+      l.category as item_category
+    from public.ogf_ledger l
+    join public.ogf_reports r on r.id = l.report_id
+    order by l.code, r.date_to desc, r.date_from desc, r.uploaded_at desc, r.id desc
+  ),
+  latest_closing as (
+    select
+      l.code as item_code,
+      l.closing_qty as cur_closing_qty,
+      l.closing_sum as cur_closing_sum
+    from public.ogf_ledger l
+    where l.report_id = v_latest_report_id
+  ),
+  last_week_items as (
+    select
+      l.code as item_code,
+      sum(l.expense_qty)::numeric as cur_qty,
+      sum(l.expense_sum)::numeric as cur_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    where v_last_week_start is not null
+      and wr.w_start = v_last_week_start
+    group by l.code
+  ),
+  prev_week_items as (
+    select
+      l.code as item_code,
+      (sum(l.expense_qty) / nullif(v_prev_week_count, 0))::numeric as base_qty,
+      (sum(l.expense_sum) / nullif(v_prev_week_count, 0))::numeric as base_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    join prev_week_starts pw on pw.w_start = wr.w_start
+    where v_prev_week_count >= 3
+    group by l.code
+  ),
+  -- 1. Рост расхода (growth)
+  growth_anomalies as (
+    select
+      'growth'::text as a_type,
+      li.item_code,
+      lm.item_name,
+      lm.item_unit,
+      lm.item_category,
+      v_last_week_start as w_start,
+      (v_last_week_start + 6)::date as w_end,
+      li.cur_qty,
+      pi.base_qty,
+      round((li.cur_qty / pi.base_qty)::numeric, 4) as calc_ratio,
+      (li.cur_qty - pi.base_qty)::numeric as d_qty,
+      li.cur_sum,
+      pi.base_sum,
+      (li.cur_sum - pi.base_sum)::numeric as d_sum,
+      coalesce(lc.cur_closing_qty, 0)::numeric as c_qty,
+      coalesce(lc.cur_closing_sum, 0)::numeric as c_sum,
+      null::int as d_no_exp,
+      null::text as e_reason,
+      null::date as r_date
+    from last_week_items li
+    join prev_week_items pi on pi.item_code = li.item_code
+    join latest_item_meta lm on lm.item_code = li.item_code
+    left join latest_closing lc on lc.item_code = li.item_code
+    where v_prev_week_count >= 3
+      and li.cur_qty > 0
+      and pi.base_qty > 0
+      and (li.cur_qty / pi.base_qty) >= v_growth_ratio
+      and (
+        (li.cur_qty - pi.base_qty) >= v_min_units
+        or (li.cur_sum - pi.base_sum) >= v_min_sum
+      )
+  ),
+  -- 2. Остановка расхода (stop)
+  stop_anomalies as (
+    select
+      'stop'::text as a_type,
+      pi.item_code,
+      lm.item_name,
+      lm.item_unit,
+      lm.item_category,
+      v_last_week_start as w_start,
+      (v_last_week_start + 6)::date as w_end,
+      coalesce(li.cur_qty, 0)::numeric as cur_qty,
+      pi.base_qty,
+      0::numeric as calc_ratio,
+      (0 - pi.base_qty)::numeric as d_qty,
+      coalesce(li.cur_sum, 0)::numeric as cur_sum,
+      pi.base_sum,
+      (0 - pi.base_sum)::numeric as d_sum,
+      lc.cur_closing_qty as c_qty,
+      lc.cur_closing_sum as c_sum,
+      null::int as d_no_exp,
+      null::text as e_reason,
+      null::date as r_date
+    from prev_week_items pi
+    join latest_closing lc on lc.item_code = pi.item_code
+    join latest_item_meta lm on lm.item_code = pi.item_code
+    left join last_week_items li on li.item_code = pi.item_code
+    where v_prev_week_count >= 3
+      and pi.base_qty >= v_min_units
+      and coalesce(li.cur_qty, 0) = 0
+      and lc.cur_closing_qty > 0
+  ),
+  -- 3. Залежи (stale): остаток >= ogf_min_sum и 0 расхода за последние 30 дней (при истории >= 30 дней)
+  exp_last_30 as (
+    select
+      l.code as item_code,
+      sum(l.expense_qty)::numeric as qty_30
+    from public.ogf_ledger l
+    join public.ogf_reports r on r.id = l.report_id
+    where v_total_covered_days >= 30
+      and r.date_to >= (v_max_date_to - 29)
+    group by l.code
+  ),
+  last_nonzero_expense as (
+    select
+      l.code as item_code,
+      max(r.date_to) as last_exp_date
+    from public.ogf_ledger l
+    join public.ogf_reports r on r.id = l.report_id
+    where l.expense_qty > 0
+    group by l.code
+  ),
+  stale_anomalies as (
+    select
+      'stale'::text as a_type,
+      lc.item_code,
+      lm.item_name,
+      lm.item_unit,
+      lm.item_category,
+      null::date as w_start,
+      null::date as w_end,
+      0::numeric as cur_qty,
+      0::numeric as base_qty,
+      null::numeric as calc_ratio,
+      0::numeric as d_qty,
+      0::numeric as cur_sum,
+      0::numeric as base_sum,
+      0::numeric as d_sum,
+      lc.cur_closing_qty as c_qty,
+      lc.cur_closing_sum as c_sum,
+      greatest(
+        30,
+        coalesce(
+          (v_max_date_to - lne.last_exp_date)::int,
+          (v_max_date_to - coalesce(v_min_date_from, v_max_date_to) + 1)::int
+        )
+      )::int as d_no_exp,
+      null::text as e_reason,
+      v_max_date_to as r_date
+    from latest_closing lc
+    join latest_item_meta lm on lm.item_code = lc.item_code
+    left join exp_last_30 e30 on e30.item_code = lc.item_code
+    left join last_nonzero_expense lne on lne.item_code = lc.item_code
+    where v_total_covered_days >= 30
+      and lc.cur_closing_qty > 0
+      and lc.cur_closing_sum >= v_min_sum
+      and coalesce(e30.qty_30, 0) = 0
+  ),
+  -- 4. Ошибки учёта (errors): работает при любом числе отчётов
+  raw_errors as (
+    select
+      l.code as item_code,
+      lm.item_name,
+      lm.item_unit,
+      lm.item_category,
+      l.expense_qty as cur_qty,
+      (l.opening_qty + l.receipt_qty)::numeric as avail_qty,
+      l.closing_qty as c_qty,
+      l.closing_sum as c_sum,
+      r.date_to as r_date,
+      r.id as rep_id,
+      case
+        when l.report_id = v_latest_report_id and l.closing_qty < 0 then 1
+        when l.expense_qty > l.opening_qty + l.receipt_qty + 0.001 then 2
+        else 3
+      end as prio,
+      case
+        when l.report_id = v_latest_report_id and l.closing_qty < 0 then 'Отрицательный остаток'
+        when l.expense_qty > l.opening_qty + l.receipt_qty + 0.001 then 'Расход больше остатка и прихода'
+        else 'Расхождение баланса'
+      end as e_reason
+    from public.ogf_ledger l
+    join public.ogf_reports r on r.id = l.report_id
+    join latest_item_meta lm on lm.item_code = l.code
+    where (l.report_id = v_latest_report_id and l.closing_qty < 0)
+       or (l.expense_qty > l.opening_qty + l.receipt_qty + 0.001)
+       or (abs((l.opening_qty + l.receipt_qty - l.expense_qty) - l.closing_qty) > 0.01)
+  ),
+  error_anomalies as (
+    select distinct on (re.item_code)
+      'errors'::text as a_type,
+      re.item_code,
+      re.item_name,
+      re.item_unit,
+      re.item_category,
+      null::date as w_start,
+      null::date as w_end,
+      re.cur_qty,
+      re.avail_qty as base_qty,
+      null::numeric as calc_ratio,
+      (re.cur_qty - re.avail_qty)::numeric as d_qty,
+      0::numeric as cur_sum,
+      0::numeric as base_sum,
+      0::numeric as d_sum,
+      re.c_qty,
+      re.c_sum,
+      null::int as d_no_exp,
+      re.e_reason,
+      re.r_date
+    from raw_errors re
+    order by re.item_code, re.prio asc, re.r_date desc, re.rep_id desc
+  ),
+  -- 5. Скачок в деньгах (money_jump): всего по всем позициям и по каждой категории
+  last_money_all as (
+    select coalesce(sum(l.expense_sum), 0)::numeric as cur_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    where v_last_week_start is not null
+      and wr.w_start = v_last_week_start
+  ),
+  prev_money_all as (
+    select (coalesce(sum(l.expense_sum), 0) / nullif(v_prev_week_count, 0))::numeric as base_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    join prev_week_starts pw on pw.w_start = wr.w_start
+    where v_prev_week_count >= 3
+  ),
+  last_money_cat as (
+    select
+      nullif(btrim(l.category), '') as cat_name,
+      sum(l.expense_sum)::numeric as cur_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    where v_last_week_start is not null
+      and wr.w_start = v_last_week_start
+      and nullif(btrim(l.category), '') is not null
+    group by nullif(btrim(l.category), '')
+  ),
+  prev_money_cat as (
+    select
+      nullif(btrim(l.category), '') as cat_name,
+      (sum(l.expense_sum) / nullif(v_prev_week_count, 0))::numeric as base_sum
+    from public.ogf_ledger l
+    join in_week_reports wr on wr.id = l.report_id
+    join prev_week_starts pw on pw.w_start = wr.w_start
+    where v_prev_week_count >= 3
+      and nullif(btrim(l.category), '') is not null
+    group by nullif(btrim(l.category), '')
+  ),
+  money_jump_anomalies as (
+    select
+      'money_jump'::text as a_type,
+      '__ALL__'::text as item_code,
+      'Все позиции'::text as item_name,
+      ''::text as item_unit,
+      null::text as item_category,
+      v_last_week_start as w_start,
+      (v_last_week_start + 6)::date as w_end,
+      0::numeric as cur_qty,
+      0::numeric as base_qty,
+      round((la.cur_sum / pa.base_sum)::numeric, 4) as calc_ratio,
+      0::numeric as d_qty,
+      la.cur_sum,
+      pa.base_sum,
+      (la.cur_sum - pa.base_sum)::numeric as d_sum,
+      0::numeric as c_qty,
+      0::numeric as c_sum,
+      null::int as d_no_exp,
+      null::text as e_reason,
+      null::date as r_date
+    from last_money_all la
+    cross join prev_money_all pa
+    where v_prev_week_count >= 3
+      and pa.base_sum > 0
+      and (la.cur_sum / pa.base_sum) >= v_money_jump_ratio
+
+    union all
+
+    select
+      'money_jump'::text as a_type,
+      '__CAT__:' || lc_cat.cat_name as item_code,
+      lc_cat.cat_name as item_name,
+      ''::text as item_unit,
+      lc_cat.cat_name as item_category,
+      v_last_week_start as w_start,
+      (v_last_week_start + 6)::date as w_end,
+      0::numeric as cur_qty,
+      0::numeric as base_qty,
+      round((lc_cat.cur_sum / pc_cat.base_sum)::numeric, 4) as calc_ratio,
+      0::numeric as d_qty,
+      lc_cat.cur_sum,
+      pc_cat.base_sum,
+      (lc_cat.cur_sum - pc_cat.base_sum)::numeric as d_sum,
+      0::numeric as c_qty,
+      0::numeric as c_sum,
+      null::int as d_no_exp,
+      null::text as e_reason,
+      null::date as r_date
+    from last_money_cat lc_cat
+    join prev_money_cat pc_cat on pc_cat.cat_name = lc_cat.cat_name
+    where v_prev_week_count >= 3
+      and pc_cat.base_sum > 0
+      and (lc_cat.cur_sum / pc_cat.base_sum) >= v_money_jump_ratio
+  ),
+  all_anomalies as (
+    select *, 1 as sec_order, coalesce(calc_ratio, 0) as sort_primary, coalesce(d_qty, 0) as sort_secondary from growth_anomalies
+    union all
+    select *, 2 as sec_order, coalesce(base_qty, 0) as sort_primary, coalesce(c_qty, 0) as sort_secondary from stop_anomalies
+    union all
+    select *, 3 as sec_order, coalesce(c_sum, 0) as sort_primary, coalesce(c_qty, 0) as sort_secondary from stale_anomalies
+    union all
+    select *, 4 as sec_order, coalesce(abs(c_qty), 0) as sort_primary, coalesce(abs(d_qty), 0) as sort_secondary from error_anomalies
+    union all
+    select *, 5 as sec_order, case when item_code = '__ALL__' then 1000000 else coalesce(calc_ratio, 0) end as sort_primary, coalesce(d_sum, 0) as sort_secondary from money_jump_anomalies
+  )
+  select
+    aa.a_type,
+    aa.item_code,
+    aa.item_name,
+    aa.item_unit,
+    aa.item_category,
+    aa.w_start,
+    aa.w_end,
+    aa.cur_qty,
+    aa.base_qty,
+    aa.calc_ratio,
+    aa.d_qty,
+    aa.cur_sum,
+    aa.base_sum,
+    aa.d_sum,
+    aa.c_qty,
+    aa.c_sum,
+    aa.d_no_exp,
+    aa.e_reason,
+    aa.r_date
+  from all_anomalies aa
+  order by aa.sec_order asc, aa.sort_primary desc, aa.sort_secondary desc, aa.item_name asc;
+end;
+$$;
+
 revoke all on function public.ogf_consumption(int, text) from public, anon, authenticated;
 grant execute on function public.ogf_consumption(int, text) to service_role;
 
@@ -1087,6 +1771,15 @@ grant execute on function public.ogf_daily(text, int) to service_role;
 
 revoke all on function public.ogf_search_all_items(text, int, int) from public, anon, authenticated;
 grant execute on function public.ogf_search_all_items(text, int, int) to service_role;
+
+revoke all on function public.ogf_weeks(int) from public, anon, authenticated;
+grant execute on function public.ogf_weeks(int) to service_role;
+
+revoke all on function public.ogf_analysis_meta() from public, anon, authenticated;
+grant execute on function public.ogf_analysis_meta() to service_role;
+
+revoke all on function public.ogf_anomalies() from public, anon, authenticated;
+grant execute on function public.ogf_anomalies() to service_role;
 
 -- Разовая безопасная очистка ошибочно попавших итоговых и групповых строк из ogf_ledger
 delete from public.ogf_ledger as l

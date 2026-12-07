@@ -1,4 +1,8 @@
 import { addDaysIso } from './digest';
+import {
+  formatSummaryAnomaliesLines,
+  type OgfAnomalyRow,
+} from './ogfAnomalies';
 import { formatIsoDateRu } from './ogfImport';
 import {
   filterAndSortOgfLowStock,
@@ -313,8 +317,11 @@ export function buildOgfSummaryMessages(params: {
   lowDays: number;
   prevHistory?: OgfPreviousExpenseHistory;
   isAdmin: boolean;
+  canSeeMoney?: boolean;
+  anomalies?: OgfAnomalyRow[];
   nameMaxLen?: number;
 }): string[] {
+  const showMoney = params.canSeeMoney ?? params.isAdmin;
   const nameMaxLen = params.nameMaxLen ?? OGF_SUMMARY_NAME_MAX_LEN;
   const isSingleDay = params.dateFrom === params.dateTo;
 
@@ -353,9 +360,9 @@ export function buildOgfSummaryMessages(params: {
   });
 
   const expenseFooterLines = [`Позиций с расходом: <b>${expenseRows.length}</b>`];
-  if (params.isAdmin) {
+  if (showMoney) {
     expenseFooterLines.push(
-      `Сумма расхода: <b>${formatOgfMoney(totalExpenseSum)}</b>`,
+      `Сумма расхода: <b>${formatOgfMoney(totalExpenseSum)}</b> (в учётных ценах)`,
     );
   }
 
@@ -401,12 +408,34 @@ export function buildOgfSummaryMessages(params: {
       emptyText: 'Расход не зафиксирован.',
       footerLines: expenseFooterLines,
     },
-    {
-      headerLine: `⚠️ <b>Скоро закончится (≤ ${params.lowDays} дн.)</b>`,
-      items: lowBlocks,
-      emptyText: `Позиций с запасом до ${params.lowDays} дн. нет.`,
-    },
   ];
+
+  // Блок системных аномалий (число и топ-3 самых заметных, с учётом прав на суммы)
+  if (params.anomalies !== undefined) {
+    const anomBlock = formatSummaryAnomaliesLines(
+      params.anomalies,
+      showMoney,
+      nameMaxLen,
+    );
+    if (anomBlock.totalCount > 0) {
+      sections.push({
+        headerLine: anomBlock.headerLine,
+        items: anomBlock.itemLines,
+      });
+    } else {
+      sections.push({
+        headerLine: anomBlock.headerLine,
+        items: [],
+        footerLines: [anomBlock.headerLine],
+      });
+    }
+  }
+
+  sections.push({
+    headerLine: `⚠️ <b>Скоро закончится (≤ ${params.lowDays} дн.)</b>`,
+    items: lowBlocks,
+    emptyText: `Позиций с запасом до ${params.lowDays} дн. нет.`,
+  });
 
   if (receiptRows.length > 0) {
     sections.push({

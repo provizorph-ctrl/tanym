@@ -4,6 +4,7 @@ import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import type { Update } from 'grammy/types';
 import {
   hasOgfAccess,
+  hasOgfMoneyAccess,
   registerAccessControl,
   type AccessDependencies,
 } from '../lib/access';
@@ -24,14 +25,18 @@ import {
   getExpiringStockRows,
   getLatestOgfReport,
   getMetaValue,
+  getOgfAnalysisMeta,
+  getOgfAnomalies,
   getOgfCardEntry,
   getOgfConsumption,
   getOgfDaily,
   getOgfLowDays,
+  getOgfParams,
   getOgfPreviousSingleDayHistory,
   getOgfReportById,
   getOgfReportSummaryData,
   getOgfStatsItemMeta,
+  getOgfWeeks,
   getSingleDayOgfReportByDate,
   getStockCardRows,
   getUserState,
@@ -47,6 +52,7 @@ import {
   searchOgfItems,
   searchStockItems,
   setMetaValue,
+  setOgfParam,
   setUserOgfSubscribed,
   setUserSearchMode,
   subscribeUser,
@@ -70,8 +76,19 @@ import {
 } from '../lib/digest';
 import {
   buildOgfItemExcelBuffer,
-  buildOgfPeriodExcelBuffer,
 } from '../lib/ogfExcel';
+import {
+  DEFAULT_OGF_PARAMS,
+  formatOgfAnomaliesView,
+  formatOgfParamsView,
+  parseOgfSetArg,
+  type OgfAnalysisMeta,
+  type OgfAnomalyRow,
+  type OgfAnomalyType,
+  type OgfParamKey,
+  type OgfParams,
+  type OgfWeekEntry,
+} from '../lib/ogfAnomalies';
 import {
   countPeriodDaysInclusive,
   formatIsoDateRu,
@@ -82,12 +99,8 @@ import {
 } from '../lib/ogfImport';
 import {
   formatOgfCardView,
-  formatOgfLowStockView,
   formatOgfSearchResultsView,
   formatOgfStatsCardView,
-  formatOgfTopCategoryView,
-  formatOgfTopPeriodView,
-  formatOgfTopResultsView,
   OGF_LOW_MAX_DAYS,
   OGF_LOW_MIN_DAYS,
   OGF_SEARCH_PAGE_SIZE,
@@ -97,7 +110,6 @@ import {
   type OgfDailyEntry,
   type OgfSearchItemsPage,
   type OgfStatsItemMeta,
-  type OgfTopSortBy,
   type OgfWindowSummary,
 } from '../lib/ogfSearch';
 import {
@@ -229,6 +241,11 @@ export interface OgfBotStore {
     days?: number;
     codes: string[];
   }): Promise<OgfPreviousExpenseHistory>;
+  getWeeks?(params?: { weeks?: number }): Promise<OgfWeekEntry[]>;
+  getAnalysisMeta?(): Promise<OgfAnalysisMeta>;
+  getAnomalies?(): Promise<OgfAnomalyRow[]>;
+  getOgfParams?(): Promise<OgfParams>;
+  setOgfParam?(key: OgfParamKey, value: number): Promise<void>;
   sleep?(ms: number): Promise<void>;
 }
 
@@ -294,6 +311,11 @@ const defaultOgfStore: OgfBotStore = {
   getLatestReport: () => getLatestOgfReport(),
   getSingleDayReportByDate: (isoDate) => getSingleDayOgfReportByDate(isoDate),
   getPreviousSingleDayHistory: (params) => getOgfPreviousSingleDayHistory(params),
+  getWeeks: (params) => getOgfWeeks(params),
+  getAnalysisMeta: () => getOgfAnalysisMeta(),
+  getAnomalies: () => getOgfAnomalies(),
+  getOgfParams: () => getOgfParams(),
+  setOgfParam: (key, value) => setOgfParam(key, value),
 };
 
 /**
@@ -417,11 +439,117 @@ export function createBot(
   }
 
   /**
+   * Проверяет, доступны ли пользователю денежные суммы ОГФ (админы или ogf_access + ogf_money).
+   */
+  async function checkUserOgfMoney(ctx: Context): Promise<boolean> {
+    if (!ctx.from) {
+      return false;
+    }
+    const userStore = accessDeps?.store ?? {
+      getBotUser: (telegramId: number) => getBotUser(telegramId),
+    };
+    return hasOgfMoneyAccess(ctx.from.id, config, userStore);
+  }
+
+  /**
    * Возвращает состояние подписки пользователя на сводку ОГФ.
    */
   async function getOgfSubscribedStatus(telegramId: number): Promise<boolean> {
     const user = await getUserRecord(telegramId).catch(() => null);
     return Boolean(user?.ogf_subscribed);
+  }
+
+  /**
+   * Логирует ошибку ОГФ и возвращает нейтральное сообщение пользователю или причину ошибки админу.
+   */
+  async function handleOgfError(
+    ctx: Context,
+    logLabel: string,
+    error: unknown,
+    neutralMessage: string,
+    kind: 'reply' | 'callback',
+  ): Promise<void> {
+    console.error(logLabel, error);
+    const isAdmin = Boolean(ctx.from && config.adminIdSet.has(ctx.from.id));
+    if (!isAdmin) {
+      if (kind === 'callback') {
+        await ctx
+          .answerCallbackQuery({ text: neutralMessage, show_alert: true })
+          .catch(() => {});
+      } else {
+        await ctx.reply(neutralMessage).catch(() => {});
+      }
+      return;
+    }
+
+    const safeDetail = formatSafeDbErrorForAdmin(error, [
+      config.botToken,
+      config.supabaseServiceRoleKey,
+      config.telegramWebhookSecret,
+      config.cronSecret,
+    ]);
+    const fullAdminText = `${neutralMessage}\n\n${safeDetail}`;
+    if (kind === 'callback') {
+      const shortAlert =
+        fullAdminText.length <= 195
+          ? fullAdminText
+          : `${fullAdminText.slice(0, 192)}...`;
+      await ctx
+        .answerCallbackQuery({ text: shortAlert, show_alert: true })
+        .catch(() => {});
+      if (fullAdminText.length > 195) {
+        await ctx.reply(fullAdminText).catch(() => {});
+      }
+    } else {
+      await ctx.reply(fullAdminText).catch(() => {});
+    }
+  }
+
+  /**
+   * Читает метаданные недель и дней анализа ОГФ с безопасной заглушкой в тестах без этих методов.
+   */
+  async function fetchOgfAnalysisMeta(): Promise<OgfAnalysisMeta> {
+    if (ogfStore.getAnalysisMeta) {
+      return ogfStore.getAnalysisMeta();
+    }
+    if (botDeps?.ogf) {
+      return {
+        complete_weeks: 0,
+        covered_days: 0,
+        crossed_reports_count: 0,
+        last_complete_week_start: null,
+        last_complete_week_end: null,
+        max_date_to: null,
+        week_coverages: [],
+      };
+    }
+    return getOgfAnalysisMeta();
+  }
+
+  /**
+   * Читает все аномалии ОГФ с безопасной заглушкой в тестах без этого метода.
+   */
+  async function fetchOgfAnomalies(): Promise<OgfAnomalyRow[]> {
+    if (ogfStore.getAnomalies) {
+      return ogfStore.getAnomalies();
+    }
+    if (botDeps?.ogf) {
+      return [];
+    }
+    return getOgfAnomalies();
+  }
+
+  /**
+   * Читает недельные расходы ОГФ за последние N недель с безопасной заглушкой в тестах.
+   */
+  async function fetchOgfWeeks(weeks = 8): Promise<OgfWeekEntry[]> {
+    if (ogfStore.getWeeks) {
+      return ogfStore.getWeeks({ weeks });
+    }
+    if (botDeps?.ogf) {
+      return [];
+    }
+    return getOgfWeeks({ weeks });
   }
 
   /**
@@ -447,7 +575,7 @@ export function createBot(
   }
 
   /**
-   * Готовит сообщения сводки ОГФ (отдельно с суммами для админов и без сумм для остальных) по reportId.
+   * Готовит сообщения сводки ОГФ (с суммами для админов и ogf_money=true, без сумм для остальных) по reportId.
    */
   async function prepareOgfSummaryPair(reportId: number): Promise<{
     report: OgfReportSummary;
@@ -484,7 +612,7 @@ export function createBot(
         : (p: { beforeDateIso: string; days?: number; codes: string[] }) =>
             getOgfPreviousSingleDayHistory(p);
 
-    const [consumption30, lowDays, prevHistory] = await Promise.all([
+    const [consumption30, lowDays, prevHistory, anomalies] = await Promise.all([
       ogfStore.getConsumption({ days: 30, category: null }),
       ogfStore.getLowDays(),
       isSingleDay && topCodes.length > 0
@@ -494,6 +622,7 @@ export function createBot(
             codes: topCodes,
           })
         : Promise.resolve({ singleDayReportsCount: 0, prevExpenseByCode: {} }),
+      fetchOgfAnomalies(),
     ]);
 
     const adminMessages = buildOgfSummaryMessages({
@@ -504,6 +633,8 @@ export function createBot(
       lowDays,
       prevHistory,
       isAdmin: true,
+      canSeeMoney: true,
+      anomalies,
     });
     const userMessages = buildOgfSummaryMessages({
       dateFrom: report.date_from,
@@ -513,6 +644,8 @@ export function createBot(
       lowDays,
       prevHistory,
       isAdmin: false,
+      canSeeMoney: false,
+      anomalies,
     });
 
     return {
@@ -832,8 +965,75 @@ export function createBot(
       await ogfStore.setLowDays(days);
       await ctx.reply(`Порог раздела «Скоро закончится» (ОГФ) обновлён: ${days} дн.`);
     } catch (error) {
-      console.error('Ошибка сохранения ogf_low_days (/ogf_days):', error);
-      await ctx.reply('Не удалось сохранить настройку ОГФ. Попробуйте позже.');
+      await handleOgfError(
+        ctx,
+        'Ошибка сохранения ogf_low_days (/ogf_days):',
+        error,
+        'Не удалось сохранить настройку ОГФ. Попробуйте позже.',
+        'reply',
+      );
+    }
+  });
+
+  // Команда админа /ogf_params — просмотр настраиваемых порогов аномалий ОГФ
+  bot.command('ogf_params', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    try {
+      const getParamsFn = ogfStore.getOgfParams
+        ? ogfStore.getOgfParams
+        : botDeps?.ogf
+          ? async () => ({ ...DEFAULT_OGF_PARAMS })
+          : () => getOgfParams();
+      const params = await getParamsFn();
+      await ctx.reply(formatOgfParamsView(params), { parse_mode: 'HTML' });
+    } catch (error) {
+      await handleOgfError(
+        ctx,
+        'Ошибка чтения параметров ОГФ (/ogf_params):',
+        error,
+        'Не удалось загрузить параметры ОГФ.',
+        'reply',
+      );
+    }
+  });
+
+  // Команда админа /ogf_set <параметр> <значение> — изменение порогов аномалий в meta
+  bot.command('ogf_set', async (ctx: Context) => {
+    if (!ctx.from || !config.adminIdSet.has(ctx.from.id)) {
+      await ctx.reply('Эта команда доступна только администраторам.');
+      return;
+    }
+
+    const parsed = parseOgfSetArg(ctx.message?.text);
+    if (!parsed.ok) {
+      await ctx.reply(parsed.error);
+      return;
+    }
+
+    try {
+      if (ogfStore.setOgfParam) {
+        await ogfStore.setOgfParam(parsed.key, parsed.value);
+      } else if (ogfStore.setMeta) {
+        await ogfStore.setMeta(parsed.key, String(parsed.value));
+      } else if (!botDeps?.ogf) {
+        await setOgfParam(parsed.key, parsed.value);
+      }
+      await ctx.reply(
+        `Параметр <code>${parsed.key}</code> обновлён: <b>${parsed.formattedValue}</b>.`,
+        { parse_mode: 'HTML' },
+      );
+    } catch (error) {
+      await handleOgfError(
+        ctx,
+        'Ошибка сохранения параметра ОГФ (/ogf_set):',
+        error,
+        'Не удалось сохранить параметр ОГФ.',
+        'reply',
+      );
     }
   });
 
@@ -850,8 +1050,13 @@ export function createBot(
       await updateOgfSubscription(ctx.from.id, true);
       await ctx.reply('Вы подписались на ежедневную сводку ОГФ.');
     } catch (error) {
-      console.error('Ошибка подписки на сводку ОГФ (/ogf_subscribe):', error);
-      await ctx.reply('Не удалось оформить подписку на сводку ОГФ. Попробуйте позже.');
+      await handleOgfError(
+        ctx,
+        'Ошибка подписки на сводку ОГФ (/ogf_subscribe):',
+        error,
+        'Не удалось оформить подписку на сводку ОГФ. Попробуйте позже.',
+        'reply',
+      );
     }
   });
 
@@ -868,8 +1073,13 @@ export function createBot(
       await updateOgfSubscription(ctx.from.id, false);
       await ctx.reply('Вы отписались от сводки ОГФ.');
     } catch (error) {
-      console.error('Ошибка отписки от сводки ОГФ (/ogf_unsubscribe):', error);
-      await ctx.reply('Не удалось отменить подписку на сводку ОГФ. Попробуйте позже.');
+      await handleOgfError(
+        ctx,
+        'Ошибка отписки от сводки ОГФ (/ogf_unsubscribe):',
+        error,
+        'Не удалось отменить подписку на сводку ОГФ. Попробуйте позже.',
+        'reply',
+      );
     }
   });
 
@@ -921,8 +1131,13 @@ export function createBot(
         await ctx.reply(msgText, { parse_mode: 'HTML' });
       }
     } catch (error) {
-      console.error('Ошибка формирования сводки ОГФ (/ogf_summary):', error);
-      await ctx.reply('Не удалось сформировать сводку ОГФ. Попробуйте позже.');
+      await handleOgfError(
+        ctx,
+        'Ошибка формирования сводки ОГФ (/ogf_summary):',
+        error,
+        'Не удалось сформировать сводку ОГФ. Попробуйте позже.',
+        'reply',
+      );
     }
   });
 
@@ -1224,7 +1439,10 @@ export function createBot(
               const rawSubscribers = await listSubsFn();
 
               const seenIds = new Set<number>();
-              const eligibleRecipients: Array<{ chatId: number; isAdmin: boolean }> = [];
+              const eligibleRecipients: Array<{
+                chatId: number;
+                canSeeMoney: boolean;
+              }> = [];
 
               for (const sub of rawSubscribers) {
                 if (seenIds.has(sub.telegram_id)) {
@@ -1232,7 +1450,7 @@ export function createBot(
                 }
                 seenIds.add(sub.telegram_id);
 
-                // Перепроверяем актуальный статус и ogf_access перед отправкой
+                // Перепроверяем актуальный статус, ogf_access и ogf_money перед отправкой
                 const fresh = accessDeps?.store
                   ? await getUserRecord(sub.telegram_id).catch(() => null)
                   : sub;
@@ -1248,7 +1466,7 @@ export function createBot(
                 if (hasAccess) {
                   eligibleRecipients.push({
                     chatId: sub.telegram_id,
-                    isAdmin: isRecipientAdmin,
+                    canSeeMoney: isRecipientAdmin || Boolean(fresh?.ogf_money),
                   });
                 }
               }
@@ -1263,7 +1481,7 @@ export function createBot(
                 if (i > 0 && OGF_PUSH_PAUSE_MS > 0) {
                   await sleepFn(OGF_PUSH_PAUSE_MS);
                 }
-                const texts = recipient.isAdmin
+                const texts = recipient.canSeeMoney
                   ? prepared.adminMessages
                   : prepared.userMessages;
                 try {
@@ -1550,7 +1768,7 @@ export function createBot(
   });
 
   /**
-   * Загружает статистику по позиции ОГФ (7/30/90 дн. + 14-дневная динамика) и выводит карточку.
+   * Загружает карточку «📊 Позиция» ОГФ: 7/30/90 дн., спарклайн 14 дн., график 8 недель и аномалии.
    */
   async function sendOgfStatsCard(
     ctx: Context,
@@ -1558,12 +1776,26 @@ export function createBot(
     backToPage: number | null,
     mode: 'edit' | 'reply',
   ): Promise<void> {
-    const [meta, items7, items30, items90, dailyRows] = await Promise.all([
+    const [
+      meta,
+      items7,
+      items30,
+      items90,
+      dailyRows,
+      weeklyAll,
+      analysisMeta,
+      allAnomalies,
+      canSeeMoney,
+    ] = await Promise.all([
       ogfStore.getStatsItemMeta(code),
       ogfStore.getConsumption({ days: 7, category: null }),
       ogfStore.getConsumption({ days: 30, category: null }),
       ogfStore.getConsumption({ days: 90, category: null }),
       ogfStore.getDaily({ code, days: 14 }),
+      fetchOgfWeeks(8),
+      fetchOgfAnalysisMeta(),
+      fetchOgfAnomalies(),
+      checkUserOgfMoney(ctx),
     ]);
 
     if (!meta) {
@@ -1612,7 +1844,13 @@ export function createBot(
     const endDateIso =
       meta.latest_date_to ??
       dailyRows.at(-1)?.date_to ??
+      analysisMeta.max_date_to ??
       getAlmatyTodayIso(getNow());
+
+    const weeklyForItem = weeklyAll.filter((w) => w.code === meta.code);
+    const itemAnomalies = allAnomalies.filter(
+      (a) => a.code === meta.code && a.anomaly_type !== 'money_jump',
+    );
 
     const card = formatOgfStatsCardView({
       meta,
@@ -1620,6 +1858,10 @@ export function createBot(
       dailyRows,
       endDateIso,
       backToPage,
+      weeklyRows: weeklyForItem,
+      weekCoverages: analysisMeta.week_coverages,
+      itemAnomalies,
+      canSeeMoney,
     });
 
     if (mode === 'edit') {
@@ -1646,113 +1888,230 @@ export function createBot(
     }
   }
 
-  // Инлайн-кнопки меню ОГФ: «🏥 Меню», «🔍 Остаток ОГФ», «📉 Скоро закончится», «📈 Топ расходов», «📊 Статистика», «🔔 Сводка ОГФ»
-  bot.callbackQuery(/^ogf:menu:(home|search|low|top|stats|sub)$/, async (ctx) => {
-    if (!ctx.from) {
-      return;
-    }
-    if (!(await checkUserOgfAccess(ctx))) {
-      await ctx
-        .answerCallbackQuery({
-          text: 'У вас нет доступа к разделу ОГФ.',
-          show_alert: true,
-        })
-        .catch(() => {});
-      return;
-    }
+  // Инлайн-кнопки обновлённого меню ОГФ:
+  // «🚨 Аномалии», «📈 Динамика», «💰 Деньги и ABC», «📄 Отчёт Excel», «🔍 Остаток ОГФ», «📊 Позиция», «🔔 Сводка ОГФ»
+  bot.callbackQuery(
+    /^ogf:menu:(home|anomalies|dynamics|money|excel|search|stats|sub)$/,
+    async (ctx) => {
+      if (!ctx.from) {
+        return;
+      }
+      if (!(await checkUserOgfAccess(ctx))) {
+        await ctx
+          .answerCallbackQuery({
+            text: 'У вас нет доступа к разделу ОГФ.',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
 
-    const section = ctx.match[1];
+      const section = ctx.match[1];
 
-    if (section === 'home') {
-      const isOgfSubscribed = await getOgfSubscribedStatus(ctx.from.id);
-      const homeText = '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:';
-      const markup = createOgfMenuInlineKeyboard(isOgfSubscribed);
-      try {
-        await ctx.editMessageText(homeText, {
-          parse_mode: 'HTML',
-          reply_markup: markup,
-        });
-      } catch (editError) {
-        const msg = editError instanceof Error ? editError.message : '';
-        if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(homeText, {
+      if (section === 'dynamics' || section === 'money' || section === 'excel') {
+        await ctx
+          .answerCallbackQuery({
+            text: 'Раздел в разработке',
+            show_alert: true,
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (section === 'home') {
+        const isOgfSubscribed = await getOgfSubscribedStatus(ctx.from.id);
+        const homeText = '🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:';
+        const markup = createOgfMenuInlineKeyboard(isOgfSubscribed);
+        try {
+          await ctx.editMessageText(homeText, {
             parse_mode: 'HTML',
             reply_markup: markup,
           });
-        }
-      }
-      await ctx.answerCallbackQuery().catch(() => {});
-      return;
-    }
-
-    if (section === 'sub') {
-      try {
-        const currentSubscribed = await getOgfSubscribedStatus(ctx.from.id);
-        const nextSubscribed = !currentSubscribed;
-        await updateOgfSubscription(ctx.from.id, nextSubscribed);
-
-        const markup = createOgfMenuInlineKeyboard(nextSubscribed);
-        try {
-          await ctx.editMessageReplyMarkup({ reply_markup: markup });
         } catch (editError) {
           const msg = editError instanceof Error ? editError.message : '';
           if (!/message is not modified/i.test(msg)) {
-            await ctx.reply('🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:', {
+            await ctx.reply(homeText, {
               parse_mode: 'HTML',
               reply_markup: markup,
             });
           }
         }
-        await ctx
-          .answerCallbackQuery({
-            text: nextSubscribed
-              ? 'Подписка на сводку ОГФ включена'
-              : 'Подписка на сводку ОГФ выключена',
-          })
-          .catch(() => {});
+        await ctx.answerCallbackQuery().catch(() => {});
+        return;
+      }
+
+      if (section === 'sub') {
+        try {
+          const currentSubscribed = await getOgfSubscribedStatus(ctx.from.id);
+          const nextSubscribed = !currentSubscribed;
+          await updateOgfSubscription(ctx.from.id, nextSubscribed);
+
+          const markup = createOgfMenuInlineKeyboard(nextSubscribed);
+          try {
+            await ctx.editMessageReplyMarkup({ reply_markup: markup });
+          } catch (editError) {
+            const msg = editError instanceof Error ? editError.message : '';
+            if (!/message is not modified/i.test(msg)) {
+              await ctx.reply('🏥 <b>Склад ОГФ</b>\nВыберите нужный раздел:', {
+                parse_mode: 'HTML',
+                reply_markup: markup,
+              });
+            }
+          }
+          await ctx
+            .answerCallbackQuery({
+              text: nextSubscribed
+                ? 'Подписка на сводку ОГФ включена'
+                : 'Подписка на сводку ОГФ выключена',
+            })
+            .catch(() => {});
+        } catch (error) {
+          await handleOgfError(
+            ctx,
+            'Ошибка переключения подписки на сводку ОГФ (ogf:menu:sub):',
+            error,
+            'Не удалось изменить подписку на сводку ОГФ. Попробуйте позже.',
+            'callback',
+          );
+        }
+        return;
+      }
+
+      if (section === 'anomalies') {
+        try {
+          const [meta, anomalies, canSeeMoney] = await Promise.all([
+            fetchOgfAnalysisMeta(),
+            fetchOgfAnomalies(),
+            checkUserOgfMoney(ctx),
+          ]);
+          const view = formatOgfAnomaliesView({
+            meta,
+            anomalies,
+            canSeeMoney,
+            section: null,
+          });
+          try {
+            await ctx.editMessageText(view.text, {
+              parse_mode: 'HTML',
+              reply_markup: view.replyMarkup,
+            });
+          } catch (editError) {
+            const msg = editError instanceof Error ? editError.message : '';
+            if (!/message is not modified/i.test(msg)) {
+              await ctx.reply(view.text, {
+                parse_mode: 'HTML',
+                reply_markup: view.replyMarkup,
+              });
+            }
+          }
+          await ctx.answerCallbackQuery().catch(() => {});
+        } catch (error) {
+          await handleOgfError(
+            ctx,
+            'Ошибка раздела ОГФ «Аномалии» (ogf:menu:anomalies):',
+            error,
+            'Не удалось загрузить аномалии ОГФ. Попробуйте позже.',
+            'callback',
+          );
+        }
+        return;
+      }
+
+      if (section === 'stats') {
+        try {
+          await ogfStore.setSearchMode({
+            telegramId: ctx.from.id,
+            mode: 'ogf_stats',
+          });
+          await ctx.answerCallbackQuery().catch(() => {});
+          await ctx.reply(
+            '📊 <b>Позиция ОГФ</b>\nНапишите название препарата, МНН или код (минимум 2 символа).\n\nДля возврата к основному поиску по аптеке нажмите «🔍 Поиск».',
+            { parse_mode: 'HTML' },
+          );
+        } catch (error) {
+          await handleOgfError(
+            ctx,
+            'Ошибка включения режима «Позиция ОГФ» (ogf:menu:stats):',
+            error,
+            'Не удалось включить поиск по позиции ОГФ. Попробуйте позже.',
+            'callback',
+          );
+        }
+        return;
+      }
+
+      try {
+        await ogfStore.setSearchMode({ telegramId: ctx.from.id, mode: 'ogf' });
+        await ctx.answerCallbackQuery().catch(() => {});
+        await ctx.reply(
+          '🔍 <b>Поиск по остатку склада ОГФ</b>\nНапишите название препарата, МНН или код (минимум 2 символа).\n\nДля возврата к основному поиску по аптеке нажмите «🔍 Поиск».',
+          { parse_mode: 'HTML' },
+        );
       } catch (error) {
-        console.error('Ошибка переключения подписки на сводку ОГФ (ogf:menu:sub):', error);
+        await handleOgfError(
+          ctx,
+          'Ошибка включения режима поиска ОГФ (ogf:menu:search):',
+          error,
+          'Не удалось включить поиск ОГФ. Попробуйте позже.',
+          'callback',
+        );
+      }
+    },
+  );
+
+  // Пагинация и переключение разделов экрана «🚨 Аномалии»: ogfa:overview | ogfa:sec:<type>:<page>
+  bot.callbackQuery(
+    /^ogfa:(overview|sec:(growth|stop|stale|errors|money_jump):(\d+))$/,
+    async (ctx) => {
+      if (!ctx.from) {
+        return;
+      }
+      if (!(await checkUserOgfAccess(ctx))) {
         await ctx
           .answerCallbackQuery({
-            text: 'Не удалось изменить подписку на сводку ОГФ. Попробуйте позже.',
+            text: 'У вас нет доступа к разделу ОГФ.',
             show_alert: true,
           })
           .catch(() => {});
+        return;
       }
-      return;
-    }
 
-    if (section === 'top') {
-      const periodView = formatOgfTopPeriodView();
+      const isOverview = ctx.match[1] === 'overview';
+      const sec = isOverview ? null : (ctx.match[2] as OgfAnomalyType);
+      const page = isOverview ? 1 : Number(ctx.match[3]);
+
+      if (!isOverview && (!Number.isSafeInteger(page) || page < 1)) {
+        await ctx
+          .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
+          .catch(() => {});
+        return;
+      }
+
       try {
-        await ctx.editMessageText(periodView.text, {
-          parse_mode: 'HTML',
-          reply_markup: periodView.replyMarkup,
-        });
-      } catch (editError) {
-        const msg = editError instanceof Error ? editError.message : '';
-        if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(periodView.text, {
-            parse_mode: 'HTML',
-            reply_markup: periodView.replyMarkup,
-          });
+        const canSeeMoney = await checkUserOgfMoney(ctx);
+        if (sec === 'money_jump' && !canSeeMoney) {
+          await ctx
+            .answerCallbackQuery({
+              text: 'У вас нет доступа к денежным показателям ОГФ.',
+              show_alert: true,
+            })
+            .catch(() => {});
+          return;
         }
-      }
-      await ctx.answerCallbackQuery().catch(() => {});
-      return;
-    }
 
-    if (section === 'low') {
-      try {
-        const [items, lowDays] = await Promise.all([
-          ogfStore.getConsumption({ days: 30, category: null }),
-          ogfStore.getLowDays(),
+        const [meta, anomalies] = await Promise.all([
+          fetchOgfAnalysisMeta(),
+          fetchOgfAnomalies(),
         ]);
-        const view = formatOgfLowStockView({
-          items,
-          lowDays,
-          page: 1,
+
+        const view = formatOgfAnomaliesView({
+          meta,
+          anomalies,
+          canSeeMoney,
+          section: sec,
+          page,
         });
+
         try {
           await ctx.editMessageText(view.text, {
             parse_mode: 'HTML',
@@ -1769,312 +2128,16 @@ export function createBot(
         }
         await ctx.answerCallbackQuery().catch(() => {});
       } catch (error) {
-        console.error('Ошибка раздела ОГФ «Скоро закончится»:', error);
-        await ctx
-          .answerCallbackQuery({
-            text: 'Не удалось загрузить список позиций ОГФ. Попробуйте позже.',
-            show_alert: true,
-          })
-          .catch(() => {});
-      }
-      return;
-    }
-
-    if (section === 'stats') {
-      try {
-        await ogfStore.setSearchMode({
-          telegramId: ctx.from.id,
-          mode: 'ogf_stats',
-        });
-        await ctx.answerCallbackQuery().catch(() => {});
-        await ctx.reply(
-          '📊 <b>Статистика позиции ОГФ</b>\nНапишите название препарата, МНН или код (минимум 2 символа).\n\nДля возврата к основному поиску по аптеке нажмите «🔍 Поиск».',
-          { parse_mode: 'HTML' },
+        await handleOgfError(
+          ctx,
+          'Ошибка пагинации раздела «Аномалии» (ogfa:):',
+          error,
+          'Не удалось загрузить список аномалий ОГФ. Попробуйте позже.',
+          'callback',
         );
-      } catch (error) {
-        console.error('Ошибка включения режима статистики ОГФ:', error);
-        await ctx
-          .answerCallbackQuery({
-            text: 'Не удалось включить раздел статистики ОГФ. Попробуйте позже.',
-            show_alert: true,
-          })
-          .catch(() => {});
       }
-      return;
-    }
-
-    try {
-      await ogfStore.setSearchMode({ telegramId: ctx.from.id, mode: 'ogf' });
-      await ctx.answerCallbackQuery().catch(() => {});
-      await ctx.reply(
-        '🔍 <b>Поиск по остатку склада ОГФ</b>\nНапишите название препарата, МНН или код (минимум 2 символа).\n\nДля возврата к основному поиску по аптеке нажмите «🔍 Поиск».',
-        { parse_mode: 'HTML' },
-      );
-    } catch (error) {
-      console.error('Ошибка включения режима поиска ОГФ:', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось включить поиск ОГФ. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
-    }
-  });
-
-  // Топ расходов ОГФ — шаг 2: выбор категории после выбора периода
-  bot.callbackQuery(/^ogft:d:(0|7|30|90)$/, async (ctx) => {
-    if (!ctx.from) {
-      return;
-    }
-    if (!(await checkUserOgfAccess(ctx))) {
-      await ctx
-        .answerCallbackQuery({
-          text: 'У вас нет доступа к разделу ОГФ.',
-          show_alert: true,
-        })
-        .catch(() => {});
-      return;
-    }
-
-    const days = Number(ctx.match[1]);
-    try {
-      const categories = await ogfStore.listCategories();
-      const catView = formatOgfTopCategoryView({ days, categories });
-      try {
-        await ctx.editMessageText(catView.text, {
-          parse_mode: 'HTML',
-          reply_markup: catView.replyMarkup,
-        });
-      } catch (editError) {
-        const msg = editError instanceof Error ? editError.message : '';
-        if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(catView.text, {
-            parse_mode: 'HTML',
-            reply_markup: catView.replyMarkup,
-          });
-        }
-      }
-      await ctx.answerCallbackQuery().catch(() => {});
-    } catch (error) {
-      console.error('Ошибка загрузки категорий топа расходов ОГФ:', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось загрузить список категорий ОГФ. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
-    }
-  });
-
-  // Топ расходов ОГФ — вывод и пагинация: ogft:r:<days>:<catIdx>:<sort>:<page>
-  bot.callbackQuery(/^ogft:r:(0|7|30|90):(\d+):(q|s):(\d+)$/, async (ctx) => {
-    if (!ctx.from) {
-      return;
-    }
-    if (!(await checkUserOgfAccess(ctx))) {
-      await ctx
-        .answerCallbackQuery({
-          text: 'У вас нет доступа к разделу ОГФ.',
-          show_alert: true,
-        })
-        .catch(() => {});
-      return;
-    }
-
-    const days = Number(ctx.match[1]);
-    const requestedCatIdx = Number(ctx.match[2]);
-    const rawSort = ctx.match[3];
-    const requestedPage = Number(ctx.match[4]);
-
-    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
-      await ctx
-        .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
-        .catch(() => {});
-      return;
-    }
-
-    // Сортировка и вывод сумм разрешены только администраторам
-    const isAdmin = config.adminIdSet.has(ctx.from.id);
-    const sortBy: OgfTopSortBy = isAdmin && rawSort === 's' ? 's' : 'q';
-
-    try {
-      let categoryLabel: string | null = null;
-      let effectiveCatIdx = 0;
-      if (requestedCatIdx > 0) {
-        const categories = await ogfStore.listCategories();
-        const found = categories[requestedCatIdx - 1];
-        if (found) {
-          categoryLabel = found;
-          effectiveCatIdx = requestedCatIdx;
-        }
-      }
-
-      const items = await ogfStore.getConsumption({
-        days: days > 0 ? days : null,
-        category: categoryLabel,
-      });
-
-      const view = formatOgfTopResultsView({
-        days,
-        categoryIndex: effectiveCatIdx,
-        categoryLabel,
-        items,
-        page: requestedPage,
-        sortBy,
-        isAdmin,
-      });
-
-      try {
-        await ctx.editMessageText(view.text, {
-          parse_mode: 'HTML',
-          reply_markup: view.replyMarkup,
-        });
-      } catch (editError) {
-        const msg = editError instanceof Error ? editError.message : '';
-        if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(view.text, {
-            parse_mode: 'HTML',
-            reply_markup: view.replyMarkup,
-          });
-        }
-      }
-      await ctx.answerCallbackQuery().catch(() => {});
-    } catch (error) {
-      console.error('Ошибка формирования топа расходов ОГФ:', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось сформировать топ расходов ОГФ. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
-    }
-  });
-
-  // Выгрузка Excel за период из «Топа расходов»: ogft:xls:<days>:<catIdx>:<sort>
-  bot.callbackQuery(/^ogft:xls:(0|7|30|90):(\d+):(q|s)$/, async (ctx) => {
-    if (!ctx.from) {
-      return;
-    }
-    if (!(await checkUserOgfAccess(ctx))) {
-      await ctx
-        .answerCallbackQuery({
-          text: 'У вас нет доступа к разделу ОГФ.',
-          show_alert: true,
-        })
-        .catch(() => {});
-      return;
-    }
-
-    const days = Number(ctx.match[1]);
-    const requestedCatIdx = Number(ctx.match[2]);
-    const rawSort = ctx.match[3];
-    const isAdmin = config.adminIdSet.has(ctx.from.id);
-    const sortBy: OgfTopSortBy = isAdmin && rawSort === 's' ? 's' : 'q';
-
-    try {
-      let categoryLabel: string | null = null;
-      if (requestedCatIdx > 0) {
-        const categories = await ogfStore.listCategories();
-        categoryLabel = categories[requestedCatIdx - 1] ?? null;
-      }
-
-      const items = await ogfStore.getConsumption({
-        days: days > 0 ? days : null,
-        category: categoryLabel,
-      });
-
-      if (items.length === 0) {
-        await ctx
-          .answerCallbackQuery({
-            text: 'Нет данных ОГФ за выбранный период.',
-            show_alert: true,
-          })
-          .catch(() => {});
-        return;
-      }
-
-      const { buffer, filename } = await buildOgfPeriodExcelBuffer({
-        items,
-        days,
-        sortBy,
-        isAdmin,
-      });
-
-      await ctx
-        .answerCallbackQuery({ text: 'Формирую Excel...' })
-        .catch(() => {});
-      await ctx.replyWithDocument(new InputFile(buffer, filename));
-    } catch (error) {
-      console.error('Ошибка выгрузки Excel за период ОГФ:', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось сформировать Excel-файл. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
-    }
-  });
-
-  // Пагинация раздела «Скоро закончится» (ОГФ): ogfl:<page>
-  bot.callbackQuery(/^ogfl:(\d+)$/, async (ctx) => {
-    if (!ctx.from) {
-      return;
-    }
-    if (!(await checkUserOgfAccess(ctx))) {
-      await ctx
-        .answerCallbackQuery({
-          text: 'У вас нет доступа к разделу ОГФ.',
-          show_alert: true,
-        })
-        .catch(() => {});
-      return;
-    }
-
-    const requestedPage = Number(ctx.match[1]);
-    if (!Number.isSafeInteger(requestedPage) || requestedPage < 1) {
-      await ctx
-        .answerCallbackQuery({ text: 'Некорректный номер страницы.' })
-        .catch(() => {});
-      return;
-    }
-
-    try {
-      const [items, lowDays] = await Promise.all([
-        ogfStore.getConsumption({ days: 30, category: null }),
-        ogfStore.getLowDays(),
-      ]);
-
-      const view = formatOgfLowStockView({
-        items,
-        lowDays,
-        page: requestedPage,
-      });
-
-      try {
-        await ctx.editMessageText(view.text, {
-          parse_mode: 'HTML',
-          reply_markup: view.replyMarkup,
-        });
-      } catch (editError) {
-        const msg = editError instanceof Error ? editError.message : '';
-        if (!/message is not modified/i.test(msg)) {
-          await ctx.reply(view.text, {
-            parse_mode: 'HTML',
-            reply_markup: view.replyMarkup,
-          });
-        }
-      }
-      await ctx.answerCallbackQuery().catch(() => {});
-    } catch (error) {
-      console.error('Ошибка пагинации раздела «Скоро закончится» ОГФ:', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось загрузить страницу списка ОГФ. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
-    }
-  });
+    },
+  );
 
   // Пагинация поиска для «Статистики ОГФ»: ogfsp:<page>
   bot.callbackQuery(/^ogfsp:(\d+)$/, async (ctx) => {
@@ -2182,17 +2245,17 @@ export function createBot(
 
       await ctx.answerCallbackQuery().catch(() => {});
     } catch (error) {
-      console.error('Ошибка пагинации поиска статистики ОГФ (ogfsp:):', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Произошла ошибка при загрузке результатов. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
+      await handleOgfError(
+        ctx,
+        'Ошибка пагинации поиска позиции ОГФ (ogfsp:):',
+        error,
+        'Произошла ошибка при загрузке результатов. Попробуйте позже.',
+        'callback',
+      );
     }
   });
 
-  // Открытие карточки статистики позиции ОГФ: ogfsi:<code>
+  // Открытие карточки позиции ОГФ: ogfsi:<code>
   bot.callbackQuery(/^ogfsi:(.+)$/, async (ctx) => {
     if (!ctx.from) {
       return;
@@ -2216,17 +2279,17 @@ export function createBot(
           : 1;
       await sendOgfStatsCard(ctx, code, backToPage, 'edit');
     } catch (error) {
-      console.error('Ошибка открытия карточки статистики ОГФ (ogfsi:):', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось загрузить статистику позиции ОГФ. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
+      await handleOgfError(
+        ctx,
+        'Ошибка открытия карточки позиции ОГФ (ogfsi:):',
+        error,
+        'Не удалось загрузить статистику позиции ОГФ. Попробуйте позже.',
+        'callback',
+      );
     }
   });
 
-  // Выгрузка Excel из карточки статистики ОГФ («Расход по дням»): ogfsx:<code>
+  // Выгрузка Excel из карточки позиции ОГФ («Расход по дням»): ogfsx:<code>
   bot.callbackQuery(/^ogfsx:(.+)$/, async (ctx) => {
     if (!ctx.from) {
       return;
@@ -2242,11 +2305,11 @@ export function createBot(
     }
 
     const code = ctx.match[1];
-    const isAdmin = config.adminIdSet.has(ctx.from.id);
     try {
-      const [meta, dailyRows] = await Promise.all([
+      const [meta, dailyRows, canSeeMoney] = await Promise.all([
         ogfStore.getStatsItemMeta(code),
         ogfStore.getDaily({ code, days: null }),
+        checkUserOgfMoney(ctx),
       ]);
 
       if (!meta) {
@@ -2262,7 +2325,7 @@ export function createBot(
       const { buffer, filename } = await buildOgfItemExcelBuffer({
         meta,
         dailyRows,
-        isAdmin,
+        isAdmin: canSeeMoney,
       });
 
       await ctx
@@ -2270,13 +2333,13 @@ export function createBot(
         .catch(() => {});
       await ctx.replyWithDocument(new InputFile(buffer, filename));
     } catch (error) {
-      console.error('Ошибка выгрузки Excel по позиции ОГФ (ogfsx:):', error);
-      await ctx
-        .answerCallbackQuery({
-          text: 'Не удалось сформировать Excel-файл. Попробуйте позже.',
-          show_alert: true,
-        })
-        .catch(() => {});
+      await handleOgfError(
+        ctx,
+        'Ошибка выгрузки Excel по позиции ОГФ (ogfsx:):',
+        error,
+        'Не удалось сформировать Excel-файл. Попробуйте позже.',
+        'callback',
+      );
     }
   });
 
@@ -2624,9 +2687,12 @@ export function createBot(
           parse_mode: 'HTML',
         });
       } catch (error) {
-        console.error('Ошибка поиска статистики ОГФ в Supabase:', error);
-        await ctx.reply(
+        await handleOgfError(
+          ctx,
+          'Ошибка поиска статистики ОГФ в Supabase:',
+          error,
           'Произошла ошибка при поиске статистики ОГФ. Попробуйте позже.',
+          'reply',
         );
       }
       return;
